@@ -60,7 +60,7 @@ impl Terminal {
     pub fn open(terminal: &str) -> Result<Terminal, Error> {
         let res = open(
             terminal,
-            OFlag::O_RDWR | OFlag::O_NOCTTY,
+            OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC,
             Mode::from_bits_truncate(0o666),
         );
         match res {

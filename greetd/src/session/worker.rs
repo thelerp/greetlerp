@@ -31,6 +31,7 @@ pub enum TerminalMode {
         path: String,
         vt: usize,
         switch: bool,
+        graphics: bool,
     },
     Stdin,
 }
@@ -48,6 +49,17 @@ impl SessionClass {
             SessionClass::User => "user",
         }
     }
+}
+
+/// Returns true if the session environment explicitly targets a graphical session
+/// (Wayland or X11). Checks the last `XDG_SESSION_TYPE=` entry to match `putenv`
+/// semantics so untyped or `tty` sessions always stay in `KD_TEXT`.
+pub fn is_graphical_env(env: &[String]) -> bool {
+    let last_type = env
+        .iter()
+        .rev()
+        .find_map(|e| e.strip_prefix("XDG_SESSION_TYPE="));
+    matches!(last_type, Some("wayland" | "x11"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +163,9 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     // buffer, invalidating our borrow.
     if let SessionClass::Greeter = class {
         pam.putenv(&format!("GREETD_SOCK={}", &listener_path))?;
+        if matches!(tty, TerminalMode::Terminal { graphics: true, .. }) {
+            pam.putenv("GREETD_SEAMLESS_HANDOVER=1")?;
+        }
     }
 
     // Fetch our arguments from the parent.
@@ -176,34 +191,60 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     // Make this process a session leader.
     setsid().map_err(|e| format!("unable to become session leader: {e}"))?;
 
+    // For seamless graphics handovers, defer VT_ACTIVATE until after pam.open_session()
+    // so keyring unlock and PAM session setup do not stall the active greeter VT.
+    let mut deferred_vt_switch: Option<(terminal::Terminal, usize)> = None;
+    let mut target_vt: Option<usize> = None;
+
     match tty {
         TerminalMode::Stdin => (),
-        TerminalMode::Terminal { path, vt, switch } => {
+        TerminalMode::Terminal {
+            path,
+            vt,
+            switch,
+            graphics,
+        } => {
             // Tell PAM what TTY we're targeting, which is used by logind.
             pam.set_item(PamItemType::TTY, &format!("tty{vt}"))?;
-            pam.putenv(&format!("XDG_VTNR={vt}"))?;
+            target_vt = Some(vt);
 
             // Opening our target terminal.
             let target_term = terminal::Terminal::open(&path)?;
 
-            // Set the target VT mode to text for compatibility. Other login managers
-            // set this to graphics, but that disallows start of textual applications,
-            // which greetd aims to support.
-            target_term.kd_setmode(terminal::KdMode::Text)?;
+            let use_graphics = graphics
+                && match class {
+                    SessionClass::Greeter => true,
+                    SessionClass::User => is_graphical_env(&env),
+                };
 
-            // Clear TTY so that it will be empty when we switch to it.
-            target_term.term_clear()?;
+            let defer_user_graphics = use_graphics && matches!(class, SessionClass::User) && switch;
 
-            // A bit more work if a VT switch is required.
-            if switch && vt != target_term.vt_get_current()? {
-                // Perform a switch to the target VT, simultaneously resetting it to
-                // VT_AUTO.
-                target_term.vt_setactivate(vt)?;
+            if use_graphics && !defer_user_graphics {
+                // Set KD_GRAPHICS before activating the target VT so the kernel skips
+                // fbcon and preserves scanout across graphics->graphics VT switches.
+                target_term.kd_setmode(terminal::KdMode::Graphics)?;
+            } else if !use_graphics {
+                // Set the target VT mode to text for compatibility. Other login managers
+                // set this to graphics, but that disallows start of textual applications,
+                // which greetd aims to support.
+                target_term.kd_setmode(terminal::KdMode::Text)?;
+
+                // Clear TTY so that it will be empty when we switch to it.
+                target_term.term_clear()?;
             }
 
             // Connect std(in|out|err), and make this our controlling TTY.
             target_term.term_connect_pipes()?;
             target_term.term_take_ctty()?;
+
+            // A bit more work if a VT switch is required.
+            if defer_user_graphics {
+                deferred_vt_switch = Some((target_term, vt));
+            } else if switch && vt != target_term.vt_get_current()? {
+                // Perform a switch to the target VT, simultaneously resetting it to
+                // VT_AUTO.
+                target_term.vt_setactivate(vt)?;
+            }
         }
     }
 
@@ -227,9 +268,22 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     for e in env.iter().chain(prepared_env.iter()) {
         pam.putenv(e)?;
     }
+    if let Some(vt) = target_vt {
+        // Set after greeter-supplied env so a greeter cannot spoof XDG_VTNR to pam_systemd.
+        pam.putenv(&format!("XDG_VTNR={vt}"))?;
+    }
 
     // Session time!
     pam.open_session(PamFlag::NONE)?;
+
+    // Configure KD_GRAPHICS and switch to the target graphics VT only after PAM session
+    // setup (and keyring unlock) has succeeded, keeping the greeter VT untouched on error.
+    if let Some((target_term, vt)) = deferred_vt_switch.take() {
+        target_term.kd_setmode(terminal::KdMode::Graphics)?;
+        if vt != target_term.vt_get_current()? {
+            target_term.vt_setactivate(vt)?;
+        }
+    }
 
     // We are done with PAM, clear variables that the child will not need.
     _ = pam.putenv("XDG_SESSION_CLASS");
@@ -330,5 +384,27 @@ pub fn main(sock: &UnixDatagram) -> Result<(), Error> {
         Err(e)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_graphical_env;
+
+    #[test]
+    fn graphical_env_allowlist() {
+        assert!(is_graphical_env(&["XDG_SESSION_TYPE=wayland".into()]));
+        assert!(is_graphical_env(&["XDG_SESSION_TYPE=x11".into()]));
+        assert!(!is_graphical_env(&["XDG_SESSION_TYPE=tty".into()]));
+        assert!(!is_graphical_env(&[]));
+        assert!(!is_graphical_env(&["FOO=bar".into()]));
+        assert!(!is_graphical_env(&[
+            "XDG_SESSION_TYPE=wayland".into(),
+            "XDG_SESSION_TYPE=tty".into(),
+        ]));
+        assert!(is_graphical_env(&[
+            "XDG_SESSION_TYPE=tty".into(),
+            "XDG_SESSION_TYPE=wayland".into(),
+        ]));
     }
 }

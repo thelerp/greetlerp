@@ -1,11 +1,11 @@
 [package]
 name = "greetd"
 version = "0.10.3"
+description = "greetlerp — Lerp fork of the greetd login manager daemon with seamless KD_GRAPHICS handover"
 authors = ["Kenny Levinsen"]
 edition = "2018"
 license = "GPL-3.0-only"
-homepage = "https://kl.wtf/projects/greetd"
-repository = "https://git.sr.ht/~kennylevinsen/greetd/"
+repository = "https://github.com/thelerp/greetlerp"
 
 [features]
 debug = []

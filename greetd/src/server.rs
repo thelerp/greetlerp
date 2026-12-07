@@ -1,4 +1,4 @@
-use std::{path::Path, rc::Rc};
+use std::{os::unix::fs::PermissionsExt, path::Path, rc::Rc};
 
 use nix::unistd::{chown, getpid, Gid, Uid};
 use tokio::{
@@ -111,6 +111,8 @@ fn get_tty(config: &Config) -> Result<TerminalMode, Error> {
     const TTY_PREFIX: &str = "/dev/tty";
     const PTS_PREFIX: &str = "/dev/pts";
 
+    let graphics = config.file.terminal.seamless;
+
     let term = match config.file.terminal.vt {
         VtSelection::Current => {
             let term = Terminal::stdin();
@@ -127,6 +129,7 @@ fn get_tty(config: &Config) -> Result<TerminalMode, Error> {
                         path: term_name,
                         vt,
                         switch: false,
+                        graphics,
                     }
                 }
                 Ok(term_name) if term_name.starts_with(PTS_PREFIX) => {
@@ -143,6 +146,7 @@ fn get_tty(config: &Config) -> Result<TerminalMode, Error> {
                         path: format!("/dev/tty{vt}"),
                         vt,
                         switch: false,
+                        graphics,
                     }
                 }
             }
@@ -157,6 +161,7 @@ fn get_tty(config: &Config) -> Result<TerminalMode, Error> {
                 path: format!("/dev/tty{vt}"),
                 vt,
                 switch: config.file.terminal.switch,
+                graphics,
             }
         }
         VtSelection::None => TerminalMode::Stdin,
@@ -164,6 +169,7 @@ fn get_tty(config: &Config) -> Result<TerminalMode, Error> {
             path: format!("/dev/tty{vt}"),
             vt,
             switch: config.file.terminal.switch,
+            graphics,
         },
     };
     Ok(term)
@@ -184,6 +190,8 @@ impl Listener {
         let _ = std::fs::remove_file(&path);
         let listener =
             UnixListener::bind(&path).map_err(|e| format!("unable to open listener: {e}"))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("unable to chmod greetd socket at {path}: {e}"))?;
         chown(path.as_str(), Some(uid), Some(gid))
             .map_err(|e| format!("unable to chown greetd socket at {path}: {e}"))?;
         Ok((path, Listener(listener)))
@@ -234,6 +242,7 @@ pub async fn main(config: Config) -> Result<(), Error> {
         greeter_service.to_string(),
         service.to_string(),
         term_mode.clone(),
+        config.file.terminal.seamless,
         config.file.general.source_profile,
         config.file.general.runfile,
         listener_path,

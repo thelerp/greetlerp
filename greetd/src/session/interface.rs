@@ -1,6 +1,9 @@
 use std::{
     ffi::CString,
-    os::unix::{io::AsRawFd, net::UnixDatagram},
+    os::unix::{
+        io::{AsRawFd, OwnedFd},
+        net::UnixDatagram,
+    },
 };
 
 use nix::{
@@ -11,10 +14,11 @@ use nix::{
 
 use async_trait::async_trait;
 
-use tokio::net::UnixDatagram as TokioUnixDatagram;
+use tokio::{io::Interest, net::UnixDatagram as TokioUnixDatagram};
 
 use super::worker::{
-    AuthMessageType, ParentToSessionChild, SessionChildToParent, SessionClass, TerminalMode,
+    send_msg_with_fd, AuthMessageType, ParentToSessionChild, SessionChildToParent, SessionClass,
+    TerminalMode,
 };
 use crate::{error::Error, scrambler::Scrambler};
 
@@ -224,11 +228,50 @@ impl Session {
     }
 
     ///
-    /// Start the session.
+    /// Start the session using the terminal configured during initiate.
     ///
     pub async fn start(&mut self) -> Result<SessionChild, Error> {
-        let msg = ParentToSessionChild::Start;
-        msg.send(&mut self.sock).await?;
+        self.start_with(None, None).await
+    }
+
+    ///
+    /// Start the session, optionally overriding its target terminal and passing
+    /// an inheritable Frame-1 readiness pipe FD via `SCM_RIGHTS`.
+    ///
+    pub async fn start_with(
+        &mut self,
+        tty: Option<TerminalMode>,
+        ready_fd: Option<OwnedFd>,
+    ) -> Result<SessionChild, Error> {
+        let msg = ParentToSessionChild::Start { tty };
+        if let Some(fd) = ready_fd {
+            let out = serde_json::to_vec(&msg)
+                .map_err(|e| format!("unable to serialize message: {e}"))?;
+            let raw_fd = fd.as_raw_fd();
+            loop {
+                self.sock
+                    .writable()
+                    .await
+                    .map_err(|e| format!("unable to wait for session socket: {e}"))?;
+                match self.sock.try_io(Interest::WRITABLE, || {
+                    send_msg_with_fd(self.sock.as_raw_fd(), &out, raw_fd)
+                }) {
+                    Ok(_) => break,
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(format!("unable to send start message: {e}").into()),
+                }
+            }
+            // Close the write end in greetd parent immediately after handing it
+            // off to the session worker.
+            drop(fd);
+        } else {
+            msg.send(&mut self.sock).await?;
+        }
 
         let sub_task = loop {
             match SessionChildToParent::recv(&mut self.sock).await? {

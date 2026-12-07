@@ -1,6 +1,14 @@
-use std::{env, ffi::CString, os::unix::net::UnixDatagram};
+use std::{
+    env,
+    ffi::CString,
+    os::unix::{
+        io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        net::UnixDatagram,
+    },
+};
 
 use nix::{
+    fcntl::{fcntl, FcntlArg, FdFlag},
     sys::wait::waitpid,
     unistd::{execve, fork, initgroups, setgid, setsid, setuid, ForkResult},
 };
@@ -80,7 +88,9 @@ pub enum ParentToSessionChild<'a> {
         env: Vec<String>,
         cmd: Vec<String>,
     },
-    Start,
+    Start {
+        tty: Option<TerminalMode>,
+    },
     Cancel,
 }
 
@@ -93,6 +103,135 @@ impl<'a> ParentToSessionChild<'a> {
         let msg = serde_json::from_slice(&data[..len])?;
         Ok(msg)
     }
+
+    pub fn recv_with_fd(
+        sock: &UnixDatagram,
+        data: &'a mut [u8; 10240],
+    ) -> Result<(ParentToSessionChild<'a>, Option<OwnedFd>), Error> {
+        let (len, received_fd) = recv_msg_with_fd(sock.as_raw_fd(), &mut data[..])?;
+        let msg = serde_json::from_slice(&data[..len])?;
+        Ok((msg, received_fd))
+    }
+}
+
+/// Send a datagram payload together with a single file descriptor over a Unix
+/// socket via `SCM_RIGHTS`.
+pub(crate) fn send_msg_with_fd(sock_fd: RawFd, payload: &[u8], fd: RawFd) -> std::io::Result<usize> {
+    #[repr(C)]
+    union CmsgBuf {
+        buf: [u8; 64],
+        _align: libc::cmsghdr,
+    }
+
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    assert!(space <= std::mem::size_of::<CmsgBuf>());
+    let mut cmsg_buf = CmsgBuf { buf: [0u8; 64] };
+
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: payload.len(),
+    };
+
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = unsafe { cmsg_buf.buf.as_mut_ptr().cast::<libc::c_void>() };
+    msg.msg_controllen = space as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        assert!(!cmsg.is_null());
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&fd as *const RawFd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+
+    let n = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Receive a datagram payload and an optional `SCM_RIGHTS` file descriptor
+/// (always marked `FD_CLOEXEC` via `MSG_CMSG_CLOEXEC`).
+pub(crate) fn recv_msg_with_fd(
+    sock_fd: RawFd,
+    data: &mut [u8],
+) -> std::io::Result<(usize, Option<OwnedFd>)> {
+    #[repr(C)]
+    union CmsgBuf {
+        buf: [u8; 128],
+        _align: libc::cmsghdr,
+    }
+    let mut cmsg_buf = CmsgBuf { buf: [0u8; 128] };
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: data.len(),
+    };
+
+    loop {
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = unsafe { cmsg_buf.buf.as_mut_ptr().cast::<libc::c_void>() };
+        msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+
+        let n = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+
+        let mut received_fd: Option<OwnedFd> = None;
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    let cmsg_len = (*cmsg).cmsg_len as usize;
+                    if cmsg_len > hdr_len {
+                        let count = (cmsg_len - hdr_len) / std::mem::size_of::<RawFd>();
+                        let data_ptr = libc::CMSG_DATA(cmsg);
+                        for i in 0..count {
+                            let mut raw_fd: RawFd = 0;
+                            std::ptr::copy_nonoverlapping(
+                                data_ptr.add(i * std::mem::size_of::<RawFd>()),
+                                (&mut raw_fd as *mut RawFd).cast::<u8>(),
+                                std::mem::size_of::<RawFd>(),
+                            );
+                            // Own every received fd so extras are closed cleanly on drop.
+                            let owned = OwnedFd::from_raw_fd(raw_fd);
+                            if received_fd.is_none() {
+                                received_fd = Some(owned);
+                            }
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        return Ok((n as usize, received_fd));
+    }
+}
+
+/// Ensure an ancillary FD does not occupy stdin/stdout/stderr (0..=2) before
+/// `term_connect_pipes()` runs `dup2(..., 0/1/2)`.
+fn ensure_fd_above_stdio(fd: OwnedFd) -> Result<OwnedFd, Error> {
+    if fd.as_raw_fd() > 2 {
+        return Ok(fd);
+    }
+    let duped = fcntl(fd.as_raw_fd(), FcntlArg::F_DUPFD_CLOEXEC(3))?;
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,7 +255,7 @@ impl SessionChildToParent {
 /// started by [`crate::session::interface::Session::start`].
 fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     let mut data = [0; 10240];
-    let (service, class, user, authenticate, tty, source_profile, listener_path) =
+    let (service, class, user, authenticate, mut tty, source_profile, listener_path) =
         match ParentToSessionChild::recv(sock, &mut data)? {
             ParentToSessionChild::InitiateLogin {
                 service,
@@ -177,12 +316,21 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
 
     SessionChildToParent::Success.send(sock)?;
 
-    // Await start request from our parent.
-    match ParentToSessionChild::recv(sock, &mut data)? {
-        ParentToSessionChild::Start => (),
-        ParentToSessionChild::Cancel => return Err("cancelled".into()),
-        msg => return Err(format!("expected Start or Cancel, got: {msg:?}").into()),
+    // Await start request from our parent (along with any deferred user VT and
+    // seamless Frame-1 readiness pipe FD).
+    let mut ready_fd = match ParentToSessionChild::recv_with_fd(sock, &mut data)? {
+        (ParentToSessionChild::Start { tty: override_tty }, fd) => {
+            if let Some(new_tty) = override_tty {
+                tty = new_tty;
+            }
+            fd
+        }
+        (ParentToSessionChild::Cancel, _) => return Err("cancelled".into()),
+        (msg, _) => return Err(format!("expected Start or Cancel, got: {msg:?}").into()),
     };
+    if let Some(fd) = ready_fd.take() {
+        ready_fd = Some(ensure_fd_above_stdio(fd)?);
+    }
 
     let pam_username = pam.get_user()?;
 
@@ -265,7 +413,11 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
             env::var("TERM").unwrap_or_else(|_| "linux".to_string())
         ),
     ];
-    for e in env.iter().chain(prepared_env.iter()) {
+    for e in env
+        .iter()
+        .filter(|e| !e.starts_with("GREETD_SEAMLESS_READY_FD="))
+        .chain(prepared_env.iter())
+    {
         pam.putenv(e)?;
     }
     if let Some(vt) = target_vt {
@@ -288,6 +440,12 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     // We are done with PAM, clear variables that the child will not need.
     _ = pam.putenv("XDG_SESSION_CLASS");
 
+    // Expose the Frame-1 readiness pipe FD only to the user session child,
+    // after pam.open_session() so PAM modules/logind do not observe it.
+    if let Some(ref fd) = ready_fd {
+        pam.putenv(&format!("GREETD_SEAMLESS_READY_FD={}", fd.as_raw_fd()))?;
+    }
+
     // Prepare some strings in C format that we'll need.
     let cusername = CString::new(user.name)?;
     let command = if source_profile {
@@ -306,13 +464,31 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     // PAM is weird and gets upset if you exec from the process that opened
     // the session, registering it automatically as a log-out. Thus, we must
     // exec in a new child.
+    let ready_raw_fd = ready_fd.as_ref().map(|f| f.as_raw_fd());
     #[allow(unreachable_code)]
     let child = match unsafe { fork() }.map_err(|e| format!("unable to fork: {e}"))? {
-        ForkResult::Parent { child, .. } => child,
+        ForkResult::Parent { child, .. } => {
+            // Close the write end in the session worker so ONLY the user
+            // session child holds it; EOF is then observed immediately if the
+            // child closes it or exits.
+            drop(ready_fd);
+            child
+        }
         ForkResult::Child => {
             // It is important that we do *not* return from here by
             // accidentally using '?'. The process *must* exit from within
             // this match arm.
+
+            // Clear FD_CLOEXEC on the seamless readiness pipe ONLY in the user
+            // session child so the compositor inherits it across execve.
+            if let Some(fd) = ready_raw_fd {
+                let mut cur_flags = FdFlag::from_bits_retain(
+                    fcntl(fd, FcntlArg::F_GETFD).expect("unable to get ready fd flags"),
+                );
+                cur_flags.remove(FdFlag::FD_CLOEXEC);
+                fcntl(fd, FcntlArg::F_SETFD(cur_flags))
+                    .expect("unable to clear cloexec on ready fd");
+            }
 
             // Drop privileges to target user
             initgroups(&cusername, user.gid).expect("unable to init groups");
@@ -389,7 +565,7 @@ pub fn main(sock: &UnixDatagram) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_graphical_env;
+    use super::*;
 
     #[test]
     fn graphical_env_allowlist() {
@@ -406,5 +582,67 @@ mod tests {
             "XDG_SESSION_TYPE=tty".into(),
             "XDG_SESSION_TYPE=wayland".into(),
         ]));
+    }
+
+    #[test]
+    fn start_message_scm_rights_roundtrip_and_cloexec() {
+        let (parent, child) = UnixDatagram::pair().expect("socketpair");
+
+        let mut pipe_fds = [0 as RawFd; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let msg = ParentToSessionChild::Start {
+            tty: Some(TerminalMode::Terminal {
+                path: "/dev/tty2".into(),
+                vt: 2,
+                switch: true,
+                graphics: true,
+            }),
+        };
+        let payload = serde_json::to_vec(&msg).expect("serialize");
+        send_msg_with_fd(parent.as_raw_fd(), &payload, write_fd.as_raw_fd()).expect("sendmsg");
+        drop(write_fd);
+
+        let mut buf = [0u8; 10240];
+        let (decoded, received_fd) =
+            ParentToSessionChild::recv_with_fd(&child, &mut buf).expect("recv_with_fd");
+        match decoded {
+            ParentToSessionChild::Start {
+                tty: Some(TerminalMode::Terminal { vt, graphics, .. }),
+            } => {
+                assert_eq!(vt, 2);
+                assert!(graphics);
+            }
+            other => panic!("unexpected decoded message: {:?}", other),
+        }
+
+        let received_fd = received_fd.expect("expected readiness pipe fd");
+        let flags = FdFlag::from_bits_retain(
+            fcntl(received_fd.as_raw_fd(), FcntlArg::F_GETFD).expect("F_GETFD"),
+        );
+        assert!(
+            flags.contains(FdFlag::FD_CLOEXEC),
+            "received SCM_RIGHTS fd must start with FD_CLOEXEC set"
+        );
+
+        let ready_byte = b"R";
+        let written = unsafe {
+            libc::write(
+                received_fd.as_raw_fd(),
+                ready_byte.as_ptr().cast(),
+                ready_byte.len(),
+            )
+        };
+        assert_eq!(written, 1);
+
+        let mut got = [0u8; 1];
+        let n = unsafe { libc::read(read_fd.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
+        assert_eq!(n, 1);
+        assert_eq!(&got, b"R");
     }
 }

@@ -278,18 +278,20 @@ pub async fn main(config: Config) -> Result<(), Error> {
     let mut term = signal(SignalKind::terminate()).expect("unable to listen for SIGTERM");
     let mut int = signal(SignalKind::interrupt()).expect("unable to listen for SIGINT");
 
-    loop {
+    let loop_res: Result<(), Error> = loop {
         tokio::select! {
-            _ = child.recv() => ctx.check_children().await.map_err(|e| format!("check_children: {e}"))?,
-            _ = alarm.recv() => ctx.alarm().await.map_err(|e| format!("alarm: {e}"))?,
-            _ = term.recv() => {
-                ctx.terminate().await.map_err(|e| format!("terminate: {e}"))?;
-                break;
+            _ = child.recv() => {
+                if let Err(e) = ctx.check_children().await {
+                    break Err(format!("check_children: {e}").into());
+                }
             }
-            _ = int.recv() => {
-                ctx.terminate().await.map_err(|e| format!("terminate: {e}"))?;
-                break;
+            _ = alarm.recv() => {
+                if let Err(e) = ctx.alarm().await {
+                    break Err(format!("alarm: {e}").into());
+                }
             }
+            _ = term.recv() => break ctx.terminate().await.map_err(|e| format!("terminate: {e}").into()),
+            _ = int.recv() => break ctx.terminate().await.map_err(|e| format!("terminate: {e}").into()),
             stream = listener.0.accept() => match stream {
                 Ok((stream, _)) => {
                     let client_ctx = ctx.clone();
@@ -300,10 +302,20 @@ pub async fn main(config: Config) -> Result<(), Error> {
                         }
                     });
                 },
-                Err(err) => return Err(format!("accept: {err}").into()),
+                Err(err) => break Err(format!("accept: {err}").into()),
             }
+        }
+    };
+
+    if loop_res.is_err() {
+        let _ = ctx.terminate().await;
+    }
+
+    if matches!(term_mode, TerminalMode::Terminal { graphics: true, .. }) {
+        if let Err(e) = reset_vt(&term_mode) {
+            eprintln!("unable to reset VT: {e}");
         }
     }
 
-    Ok(())
+    loop_res
 }

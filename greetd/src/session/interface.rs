@@ -4,17 +4,21 @@ use std::{
         io::{AsRawFd, OwnedFd},
         net::UnixDatagram,
     },
+    time::{Duration, Instant},
 };
 
 use nix::{
     fcntl::{fcntl, FcntlArg, FdFlag},
-    sys::signal::Signal,
+    sys::{
+        signal::Signal,
+        wait::{waitpid, WaitPidFlag, WaitStatus},
+    },
     unistd::{execv, fork, ForkResult, Pid},
 };
 
 use async_trait::async_trait;
 
-use tokio::{io::Interest, net::UnixDatagram as TokioUnixDatagram};
+use tokio::{io::Interest, net::UnixDatagram as TokioUnixDatagram, time::sleep};
 
 use super::worker::{
     send_msg_with_fd, AuthMessageType, ParentToSessionChild, SessionChildToParent, SessionClass,
@@ -81,6 +85,34 @@ impl SessionChild {
         let _ = nix::sys::signal::kill(self.sub_task, Signal::SIGKILL);
         let _ = nix::sys::signal::kill(self.task, Signal::SIGKILL);
     }
+
+    /// Send SIGTERM and wait up to `grace_period` for PAM teardown before escalating to SIGKILL.
+    pub async fn terminate_gracefully(&self, grace_period: Duration) {
+        self.term();
+        if wait_for_exit(self.task, grace_period, Duration::from_millis(25)).await {
+            return;
+        }
+        self.kill();
+        wait_for_exit(self.task, Duration::from_millis(500), Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_exit(pid: Pid, timeout: Duration, poll_interval: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(..))
+            | Ok(WaitStatus::Signaled(..))
+            | Err(nix::errno::Errno::ECHILD) => return true,
+            Err(nix::errno::Errno::EINTR) => continue,
+            _ => {}
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        sleep(poll_interval.min(deadline - now)).await;
+    }
 }
 
 #[derive(Debug)]
@@ -135,6 +167,11 @@ impl Session {
             sock: TokioUnixDatagram::from_std(parentfd)?,
             last_msg: None,
         })
+    }
+
+    /// Return the PID of the session worker process.
+    pub fn pid(&self) -> Pid {
+        self.task
     }
 
     /// Initiates the session, which will cause authentication to begin.

@@ -70,6 +70,64 @@ pub fn is_graphical_env(env: &[String]) -> bool {
     matches!(last_type, Some("wayland" | "x11"))
 }
 
+/// Returns true if the target VT should be placed into `KD_GRAPHICS` instead of
+/// `KD_TEXT` + `term_clear()`.
+pub(crate) fn should_use_graphics(graphics: bool, class: &SessionClass, env: &[String]) -> bool {
+    graphics
+        && match class {
+            SessionClass::Greeter => true,
+            SessionClass::User => is_graphical_env(env),
+        }
+}
+
+trait SessionRollback {
+    fn restore_text_mode(&mut self);
+    fn close_and_end_pam(&mut self);
+}
+
+struct WorkerRollback<'a, 'b> {
+    pam: &'a mut PamSession<'b>,
+    graphics_term: Option<terminal::Terminal>,
+}
+
+impl SessionRollback for WorkerRollback<'_, '_> {
+    fn restore_text_mode(&mut self) {
+        if let Some(term) = self.graphics_term.take() {
+            let _ = term.kd_setmode(terminal::KdMode::Text);
+        }
+    }
+
+    fn close_and_end_pam(&mut self) {
+        let _ = self.pam.close_session(PamFlag::NONE);
+        let _ = self.pam.setcred(PamFlag::DELETE_CRED);
+        let _ = self.pam.end();
+    }
+}
+
+struct GraphicsTermGuard(Option<terminal::Terminal>);
+
+impl Drop for GraphicsTermGuard {
+    fn drop(&mut self) {
+        if let Some(term) = self.0.take() {
+            let _ = term.kd_setmode(terminal::KdMode::Text);
+        }
+    }
+}
+
+fn run_with_session_rollback<T, R: SessionRollback, F: FnOnce(&mut R) -> Result<T, Error>>(
+    rollback: &mut R,
+    f: F,
+) -> Result<T, Error> {
+    match f(rollback) {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            rollback.restore_text_mode();
+            rollback.close_and_end_pam();
+            Err(err)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ParentToSessionChild<'a> {
     InitiateLogin {
@@ -342,6 +400,7 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     // For seamless graphics handovers, defer VT_ACTIVATE until after pam.open_session()
     // so keyring unlock and PAM session setup do not stall the active greeter VT.
     let mut deferred_vt_switch: Option<(terminal::Terminal, usize)> = None;
+    let mut graphics_guard = GraphicsTermGuard(None);
     let mut target_vt: Option<usize> = None;
 
     match tty {
@@ -356,51 +415,37 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
             pam.set_item(PamItemType::TTY, &format!("tty{vt}"))?;
             target_vt = Some(vt);
 
-            // Opening our target terminal.
             let target_term = terminal::Terminal::open(&path)?;
-
-            let use_graphics = graphics
-                && match class {
-                    SessionClass::Greeter => true,
-                    SessionClass::User => is_graphical_env(&env),
-                };
-
+            let use_graphics = should_use_graphics(graphics, &class, &env);
             let defer_user_graphics = use_graphics && matches!(class, SessionClass::User) && switch;
 
             if use_graphics && !defer_user_graphics {
-                // Set KD_GRAPHICS before activating the target VT so the kernel skips
-                // fbcon and preserves scanout across graphics->graphics VT switches.
+                // Enter KD_GRAPHICS before activating the VT so fbcon doesn't flash.
                 target_term.kd_setmode(terminal::KdMode::Graphics)?;
-            } else if !use_graphics {
-                // Set the target VT mode to text for compatibility. Other login managers
-                // set this to graphics, but that disallows start of textual applications,
-                // which greetd aims to support.
-                target_term.kd_setmode(terminal::KdMode::Text)?;
-
-                // Clear TTY so that it will be empty when we switch to it.
-                target_term.term_clear()?;
-            }
-
-            // Connect std(in|out|err), and make this our controlling TTY.
-            target_term.term_connect_pipes()?;
-            target_term.term_take_ctty()?;
-
-            // A bit more work if a VT switch is required.
-            if defer_user_graphics {
-                deferred_vt_switch = Some((target_term, vt));
-            } else if switch && vt != target_term.vt_get_current()? {
-                // Perform a switch to the target VT, simultaneously resetting it to
-                // VT_AUTO.
-                target_term.vt_setactivate(vt)?;
+                graphics_guard.0 = Some(target_term);
+                let term = graphics_guard.0.as_ref().unwrap();
+                term.term_connect_pipes()?;
+                term.term_take_ctty()?;
+                if switch && vt != term.vt_get_current()? {
+                    term.vt_setactivate(vt)?;
+                }
+            } else {
+                if !use_graphics {
+                    target_term.kd_setmode(terminal::KdMode::Text)?;
+                    target_term.term_clear()?;
+                }
+                target_term.term_connect_pipes()?;
+                target_term.term_take_ctty()?;
+                if defer_user_graphics {
+                    deferred_vt_switch = Some((target_term, vt));
+                } else if switch && vt != target_term.vt_get_current()? {
+                    target_term.vt_setactivate(vt)?;
+                }
             }
         }
     }
 
-    // PAM has to be provided a bunch of environment variables before
-    // open_session. We pass any environment variables from our greeter
-    // through here as well. This allows them to affect PAM (more
-    // specifically, pam_systemd.so), as well as make it easier to gather
-    // and set all environment variables later.
+    // Pass session environment to PAM before open_session (needed by pam_systemd).
     let prepared_env = [
         "XDG_SEAT=seat0".to_string(),
         format!("XDG_SESSION_CLASS={}", class.as_str()),
@@ -428,99 +473,118 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     // Session time!
     pam.open_session(PamFlag::NONE)?;
 
-    // Configure KD_GRAPHICS and switch to the target graphics VT only after PAM session
-    // setup (and keyring unlock) has succeeded, keeping the greeter VT untouched on error.
-    if let Some((target_term, vt)) = deferred_vt_switch.take() {
-        target_term.kd_setmode(terminal::KdMode::Graphics)?;
-        if vt != target_term.vt_get_current()? {
-            target_term.vt_setactivate(vt)?;
-        }
-    }
-
-    // We are done with PAM, clear variables that the child will not need.
-    _ = pam.putenv("XDG_SESSION_CLASS");
-
-    // Expose the Frame-1 readiness pipe FD only to the user session child,
-    // after pam.open_session() so PAM modules/logind do not observe it.
-    if let Some(ref fd) = ready_fd {
-        pam.putenv(&format!("GREETD_SEAMLESS_READY_FD={}", fd.as_raw_fd()))?;
-    }
-
-    // Prepare some strings in C format that we'll need.
-    let cusername = CString::new(user.name)?;
-    let command = if source_profile {
-        format!(
-            "[ -f /etc/profile ] && . /etc/profile; [ -f $HOME/.profile ] && . $HOME/.profile; exec {}",
-            cmd.join(" ")
-        )
-    } else {
-        format!("exec {}", cmd.join(" "))
+    // Roll back KD_GRAPHICS and PAM session state on any post-open_session failure.
+    let mut rollback = WorkerRollback {
+        pam: &mut pam,
+        graphics_term: graphics_guard.0.take(),
     };
-
-    // Extract PAM environment for use with execve below.
-    let pamenvlist = pam.getenvlist()?;
-    let envvec = pamenvlist.to_vec();
-
-    // PAM is weird and gets upset if you exec from the process that opened
-    // the session, registering it automatically as a log-out. Thus, we must
-    // exec in a new child.
-    let ready_raw_fd = ready_fd.as_ref().map(|f| f.as_raw_fd());
-    #[allow(unreachable_code)]
-    let child = match unsafe { fork() }.map_err(|e| format!("unable to fork: {e}"))? {
-        ForkResult::Parent { child, .. } => {
-            // Close the write end in the session worker so ONLY the user
-            // session child holds it; EOF is then observed immediately if the
-            // child closes it or exits.
-            drop(ready_fd);
-            child
+    let child = run_with_session_rollback(&mut rollback, |rb| {
+        // Configure KD_GRAPHICS and switch to the target graphics VT only after PAM session
+        // setup (and keyring unlock) has succeeded, keeping the greeter VT untouched on error.
+        if let Some((target_term, vt)) = deferred_vt_switch.take() {
+            target_term.kd_setmode(terminal::KdMode::Graphics)?;
+            rb.graphics_term = Some(target_term);
+            let term = rb.graphics_term.as_ref().unwrap();
+            if vt != term.vt_get_current()? {
+                term.vt_setactivate(vt)?;
+            }
         }
-        ForkResult::Child => {
-            // It is important that we do *not* return from here by
-            // accidentally using '?'. The process *must* exit from within
-            // this match arm.
 
-            // Clear FD_CLOEXEC on the seamless readiness pipe ONLY in the user
-            // session child so the compositor inherits it across execve.
-            if let Some(fd) = ready_raw_fd {
-                let mut cur_flags = FdFlag::from_bits_retain(
-                    fcntl(fd, FcntlArg::F_GETFD).expect("unable to get ready fd flags"),
-                );
-                cur_flags.remove(FdFlag::FD_CLOEXEC);
-                fcntl(fd, FcntlArg::F_SETFD(cur_flags))
-                    .expect("unable to clear cloexec on ready fd");
-            }
+        // We are done with PAM, clear variables that the child will not need.
+        _ = rb.pam.putenv("XDG_SESSION_CLASS");
 
-            // Drop privileges to target user
-            initgroups(&cusername, user.gid).expect("unable to init groups");
-            setgid(user.gid).expect("unable to set GID");
-            setuid(user.uid).expect("unable to set UID");
+        // Expose the Frame-1 readiness pipe FD only to the user session child,
+        // after pam.open_session() so PAM modules/logind do not observe it.
+        if let Some(ref fd) = ready_fd {
+            rb.pam
+                .putenv(&format!("GREETD_SEAMLESS_READY_FD={}", fd.as_raw_fd()))?;
+        }
 
-            // Set our parent death signal. setuid/setgid above resets the
-            // death signal, which is why we do this here.
-            prctl(PrctlOption::SET_PDEATHSIG(libc::SIGTERM)).expect("unable to set death signal");
-
-            // Change working directory
-            if let Err(e) = env::set_current_dir(user.dir) {
-                eprintln!("unable to set working directory: {e}");
-            }
-
-            // Run
-            let cpath = CString::new("/bin/sh").unwrap();
-
-            execve(
-                &cpath,
-                &[
-                    &cpath,
-                    &CString::new("-c").unwrap(),
-                    &CString::new(command).unwrap(),
-                ],
-                &envvec,
+        // Prepare some strings in C format that we'll need.
+        let cusername = CString::new(user.name)?;
+        let command = if source_profile {
+            format!(
+                "[ -f /etc/profile ] && . /etc/profile; [ -f $HOME/.profile ] && . $HOME/.profile; exec {}",
+                cmd.join(" ")
             )
-            .expect("unable to exec");
+        } else {
+            format!("exec {}", cmd.join(" "))
+        };
 
-            unreachable!("after exec");
+        // Extract PAM environment for use with execve below.
+        let pamenvlist = rb.pam.getenvlist()?;
+        let envvec = pamenvlist.to_vec();
+
+        // PAM is weird and gets upset if you exec from the process that opened
+        // the session, registering it automatically as a log-out. Thus, we must
+        // exec in a new child.
+        let ready_raw_fd = ready_fd.as_ref().map(|f| f.as_raw_fd());
+        #[allow(unreachable_code)]
+        match unsafe { fork() }.map_err(|e| format!("unable to fork: {e}"))? {
+            ForkResult::Parent { child, .. } => {
+                // Close the write end in the session worker so ONLY the user
+                // session child holds it; EOF is then observed immediately if the
+                // child closes it or exits.
+                drop(ready_fd);
+                Ok(child)
+            }
+            ForkResult::Child => {
+                // It is important that we do *not* return from here by
+                // accidentally using '?'. The process *must* exit from within
+                // this match arm.
+
+                // Clear FD_CLOEXEC on the seamless readiness pipe ONLY in the user
+                // session child so the compositor inherits it across execve.
+                if let Some(fd) = ready_raw_fd {
+                    let mut cur_flags = FdFlag::from_bits_retain(
+                        fcntl(fd, FcntlArg::F_GETFD).expect("unable to get ready fd flags"),
+                    );
+                    cur_flags.remove(FdFlag::FD_CLOEXEC);
+                    fcntl(fd, FcntlArg::F_SETFD(cur_flags))
+                        .expect("unable to clear cloexec on ready fd");
+                }
+
+                // Drop privileges to target user
+                initgroups(&cusername, user.gid).expect("unable to init groups");
+                setgid(user.gid).expect("unable to set GID");
+                setuid(user.uid).expect("unable to set UID");
+
+                // Set our parent death signal. setuid/setgid above resets the
+                // death signal, which is why we do this here.
+                prctl(PrctlOption::SET_PDEATHSIG(libc::SIGTERM))
+                    .expect("unable to set death signal");
+
+                // Change working directory
+                if let Err(e) = env::set_current_dir(user.dir) {
+                    eprintln!("unable to set working directory: {e}");
+                }
+
+                // Run
+                let cpath = CString::new("/bin/sh").unwrap();
+
+                execve(
+                    &cpath,
+                    &[
+                        &cpath,
+                        &CString::new("-c").unwrap(),
+                        &CString::new(command).unwrap(),
+                    ],
+                    &envvec,
+                )
+                .expect("unable to exec");
+
+                unreachable!("after exec");
+            }
         }
-    };
+    })?;
+    // Retain the target VT fd for graphical user sessions so KD_TEXT is restored on exit;
+    // greeters skip this so retiring during seamless handover leaves the VT intact.
+    let user_graphics_guard = GraphicsTermGuard(
+        matches!(class, SessionClass::User)
+            .then(|| rollback.graphics_term.take())
+            .flatten(),
+    );
+    drop(rollback);
 
     // Signal the inner PID to the parent process.
     SessionChildToParent::FinalChildPid(child.as_raw() as u64).send(sock)?;
@@ -541,6 +605,8 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
             Ok(_) => break,
         }
     }
+
+    drop(user_graphics_guard);
 
     // Close the session. This step requires root privileges to run, as it
     // will result in various forms of login teardown (including unmounting
@@ -644,5 +710,88 @@ mod tests {
         let n = unsafe { libc::read(read_fd.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
         assert_eq!(n, 1);
         assert_eq!(&got, b"R");
+    }
+
+    #[test]
+    fn should_use_graphics_matrix() {
+        let wayland = vec!["XDG_SESSION_TYPE=wayland".to_string()];
+        let tty = vec!["XDG_SESSION_TYPE=tty".to_string()];
+        let empty: Vec<String> = vec![];
+
+        assert!(should_use_graphics(true, &SessionClass::Greeter, &empty));
+        assert!(!should_use_graphics(false, &SessionClass::Greeter, &wayland));
+        assert!(should_use_graphics(true, &SessionClass::User, &wayland));
+        assert!(!should_use_graphics(true, &SessionClass::User, &empty));
+        assert!(!should_use_graphics(true, &SessionClass::User, &tty));
+        assert!(!should_use_graphics(false, &SessionClass::User, &wayland));
+    }
+
+    struct MockRollback {
+        switched_to_graphics: bool,
+        events: Vec<&'static str>,
+    }
+
+    impl SessionRollback for MockRollback {
+        fn restore_text_mode(&mut self) {
+            if self.switched_to_graphics {
+                self.switched_to_graphics = false;
+                self.events.push("kd_text");
+            }
+        }
+
+        fn close_and_end_pam(&mut self) {
+            self.events.push("pam_close_and_end");
+        }
+    }
+
+    #[test]
+    fn rollback_restores_kd_text_and_closes_pam_on_vt_setactivate_failure() {
+        let mut rb = MockRollback {
+            switched_to_graphics: false,
+            events: vec![],
+        };
+        let res: Result<(), Error> = run_with_session_rollback(&mut rb, |rb| {
+            rb.switched_to_graphics = true;
+            Err("terminal: unable to setactivate: EBUSY".into())
+        });
+        assert!(res.is_err());
+        assert_eq!(rb.events, vec!["kd_text", "pam_close_and_end"]);
+    }
+
+    #[test]
+    fn rollback_restores_kd_text_and_closes_pam_on_fork_failure() {
+        let mut rb = MockRollback {
+            switched_to_graphics: true,
+            events: vec![],
+        };
+        let res: Result<(), Error> = run_with_session_rollback(&mut rb, |_rb| {
+            Err("unable to fork: EAGAIN".into())
+        });
+        assert!(res.is_err());
+        assert_eq!(rb.events, vec!["kd_text", "pam_close_and_end"]);
+    }
+
+    #[test]
+    fn rollback_only_closes_pam_when_kd_graphics_not_entered() {
+        let mut rb = MockRollback {
+            switched_to_graphics: false,
+            events: vec![],
+        };
+        let res: Result<(), Error> = run_with_session_rollback(&mut rb, |_rb| {
+            Err("terminal: unable to set kernel display mode: EINVAL".into())
+        });
+        assert!(res.is_err());
+        assert_eq!(rb.events, vec!["pam_close_and_end"]);
+    }
+
+    #[test]
+    fn rollback_does_not_run_on_success() {
+        let mut rb = MockRollback {
+            switched_to_graphics: true,
+            events: vec![],
+        };
+        let res = run_with_session_rollback(&mut rb, |_rb| Ok(42));
+        assert_eq!(res.unwrap(), 42);
+        assert!(rb.events.is_empty());
     }
 }

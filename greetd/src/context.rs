@@ -13,7 +13,7 @@ use nix::{
 };
 use tokio::{
     io::{unix::AsyncFd, Interest},
-    sync::RwLock,
+    sync::{Notify, RwLock},
     task::JoinHandle,
     time::sleep,
 };
@@ -32,6 +32,7 @@ use crate::{
 use greetd_ipc::AuthMessageType;
 
 const SEAMLESS_READY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDOVER_START_TIMEOUT: Duration = Duration::from_secs(30);
 const RETIRE_TERM_INTERVAL: Duration = Duration::from_secs(1);
 const RETIRE_KILL_AFTER: Duration = Duration::from_secs(5);
 const RETIRE_QUICK_LOGOUT_GRACE: Duration = Duration::from_secs(2);
@@ -63,7 +64,16 @@ impl SessionChildSet {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORDED_VT_RESTORES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn restore_vt_text_mode(path: Option<&str>) {
+    #[cfg(test)]
+    if let Some(p) = path {
+        RECORDED_VT_RESTORES.with(|v| v.borrow_mut().push(p.to_string()));
+    }
     if let Some(term) = path.and_then(|p| Terminal::open(p).ok()) {
         let _ = term.kd_setmode(crate::terminal::KdMode::Text);
     }
@@ -174,6 +184,7 @@ async fn wait_for_ready_pipe(read_fd: OwnedFd) {
 /// Context keeps track of running sessions and start new ones.
 pub struct Context {
     inner: RwLock<ContextInner>,
+    handover_notify: Notify,
     greeter_bin: String,
     greeter_user: String,
     greeter_service: String,
@@ -209,6 +220,7 @@ impl Context {
                 handover_exited: false,
                 handover_vt_path: None,
             }),
+            handover_notify: Notify::new(),
             greeter_bin,
             greeter_user,
             greeter_service,
@@ -603,29 +615,57 @@ impl Context {
                             TerminalMode::Stdin => None,
                         };
                         let (ready_read_fd, ready_write_fd) = create_readiness_pipe()?;
+                        let handover_pid = s.session.pid();
                         {
                             let mut inner = self.inner.write().await;
                             inner.handover_in_progress = true;
-                            inner.handover_pid = Some(s.session.pid());
+                            inner.handover_pid = Some(handover_pid);
                             inner.handover_exited = false;
                             inner.handover_vt_path = user_vt_path.clone();
                         }
+                        struct HandoverGuard<'a>(&'a Context, bool);
+                        impl Drop for HandoverGuard<'_> {
+                            fn drop(&mut self) {
+                                if !self.1 {
+                                    if let Ok(mut inner) = self.0.inner.try_write() {
+                                        inner.finish_handover();
+                                    }
+                                }
+                            }
+                        }
+                        let mut handover_guard = HandoverGuard(self, false);
 
-                        let user_child = match s
-                            .session
-                            .start_with(Some(user_tty), Some(ready_write_fd))
+                        let user_child = match self
+                            .await_handover_start(
+                                &mut s.session,
+                                user_tty,
+                                ready_write_fd,
+                                HANDOVER_START_TIMEOUT,
+                            )
                             .await
                         {
-                            Ok(child) => child,
-                            Err(e) => {
+                            Ok(child) => {
+                                handover_guard.1 = true;
+                                drop(handover_guard);
+                                child
+                            }
+                            Err((e, timed_out)) => {
                                 drop(ready_read_fd);
                                 let (greeter_gone, already_exited) = {
                                     let mut inner = self.inner.write().await;
                                     let exited = inner.finish_handover();
                                     (inner.current.is_none(), exited)
                                 };
+                                handover_guard.1 = true;
+                                drop(handover_guard);
                                 if !already_exited {
                                     let _ = s.session.cancel().await;
+                                    if timed_out {
+                                        let _ = nix::sys::signal::kill(
+                                            handover_pid,
+                                            nix::sys::signal::Signal::SIGTERM,
+                                        );
+                                    }
                                 }
                                 self.recover_aborted_handover(
                                     user_vt_path.as_deref(),
@@ -699,6 +739,38 @@ impl Context {
         }
 
         Ok(())
+    }
+
+    async fn await_handover_start(
+        &self,
+        session: &mut Session,
+        user_tty: TerminalMode,
+        ready_write_fd: OwnedFd,
+        timeout: Duration,
+    ) -> Result<SessionChild, (Error, bool)> {
+        let exited_wait = async {
+            loop {
+                let notified = self.handover_notify.notified();
+                if self.inner.read().await.handover_exited {
+                    break;
+                }
+                notified.await;
+                if self.inner.read().await.handover_exited {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            res = session.start_with(Some(user_tty), Some(ready_write_fd)) => {
+                res.map_err(|e| (e, false))
+            }
+            _ = exited_wait => {
+                Err(("session worker exited during handover".into(), false))
+            }
+            _ = sleep(timeout) => {
+                Err(("timed out waiting for session worker during handover".into(), true))
+            }
+        }
     }
 
     async fn recover_aborted_handover(&self, user_vt_path: Option<&str>, greeter_gone: bool) {
@@ -784,6 +856,7 @@ impl Context {
                     let mut inner = self.inner.write().await;
                     if inner.handover_pid == Some(pid) {
                         inner.handover_exited = true;
+                        self.handover_notify.notify_waiters();
                         continue;
                     }
                     if let Some(g) = &inner.retiring_greeter {
@@ -793,13 +866,14 @@ impl Context {
                         }
                     }
 
-                    let (was_greeter, sesion_length) = match &inner.current {
+                    let (was_greeter, sesion_length, user_vt_path) = match inner.current.take() {
                         Some(s) if s.child.owns_pid(pid) => {
-                            let res = (s.is_greeter, s.time.elapsed());
-                            inner.current = None;
-                            res
+                            (s.is_greeter, s.time.elapsed(), s.user_vt_path)
                         }
-                        _ => continue,
+                        other => {
+                            inner.current = other;
+                            continue;
+                        }
                     };
 
                     match inner.scheduled.take() {
@@ -808,6 +882,7 @@ impl Context {
                             // start our scheduled session.
                             alarm::cancel();
                             drop(inner);
+                            restore_vt_text_mode(user_vt_path.as_deref());
                             let s = match scheduled.session.start().await {
                                 Ok(s) => s,
                                 Err(e) => return Err(format!("session start failed: {e}").into()),
@@ -824,6 +899,8 @@ impl Context {
                             }
                             let old_greeter = inner.retiring_greeter.take();
                             drop(inner);
+
+                            restore_vt_text_mode(user_vt_path.as_deref());
 
                             let teardown_start = Instant::now();
                             if let Some(old_greeter) = old_greeter {
@@ -908,6 +985,14 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tokio::task::LocalSet;
+
+    static CHILD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn drain_test_children() {
+        while let Ok(WaitStatus::Exited(..)) | Ok(WaitStatus::Signaled(..)) =
+            waitpid(None, Some(WaitPidFlag::WNOHANG))
+        {}
+    }
 
     fn make_test_context(seamless: bool) -> Rc<Context> {
         Rc::new(Context::new(
@@ -1005,6 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_byte_immediately_retires_greeter() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
         LocalSet::new()
             .run_until(async {
                 let ctx = make_test_context(true);
@@ -1053,6 +1139,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_eof_immediately_retires_greeter() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
         LocalSet::new()
             .run_until(async {
                 let ctx = make_test_context(true);
@@ -1094,6 +1181,7 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_timeout_retires_greeter_and_escalates_to_sigkill() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
         LocalSet::new()
             .run_until(async {
                 let ctx = make_test_context(true);
@@ -1142,6 +1230,7 @@ mod tests {
 
     #[tokio::test]
     async fn alarm_does_not_clobber_or_signal_retiring_greeter() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
         let ctx = make_test_context(true);
         let (mut proc, pid) = spawn_sleep_child(false);
 
@@ -1224,6 +1313,7 @@ mod tests {
 
     #[tokio::test]
     async fn retire_existing_greeter_gracefully_allows_pam_teardown_and_reaps() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
         let ctx = make_test_context(true);
         let unique = format!(
             "greetd-retire-grace-{}-{}",
@@ -1309,6 +1399,7 @@ mod tests {
 
     #[tokio::test]
     async fn retire_existing_greeter_escalates_to_sigkill_and_reaps_stubborn_child() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
         let ctx = make_test_context(true);
         let (proc, pid) = spawn_sleep_child(true);
         sleep(Duration::from_millis(80)).await;
@@ -1340,6 +1431,7 @@ mod tests {
 
     #[tokio::test]
     async fn fast_exiting_user_session_during_handover_keeps_greeter_and_aborts() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
         let ctx = make_test_context(true);
         let (mut greeter_proc, greeter_pid) = spawn_sleep_child(false);
 
@@ -1411,5 +1503,183 @@ mod tests {
         let _ = greeter_proc.kill();
         let _ = greeter_proc.wait();
         ctx.inner.write().await.current = None;
+    }
+
+    #[tokio::test]
+    async fn handover_unblocks_and_resets_lockout_when_worker_dies_or_times_out() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                let ctx = make_test_context(true);
+                let (mut greeter_proc, greeter_pid) = spawn_sleep_child(false);
+                {
+                    let mut inner = ctx.inner.write().await;
+                    inner.current = Some(SessionChildSet::greeter(SessionChild {
+                        task: greeter_pid,
+                        sub_task: greeter_pid,
+                    }));
+                }
+
+                // 1. Worker closes socketpair (e.g. crash before FinalChildPid):
+                // await_handover_start unblocks immediately without waiting for timeout.
+                let (parent_sock, child_sock) =
+                    crate::session::worker::create_worker_socketpair().expect("socketpair");
+                parent_sock.set_nonblocking(true).expect("nonblocking");
+                let mut session = Session::from_test_socket(
+                    Pid::from_raw(999_991),
+                    tokio::net::UnixDatagram::from_std(parent_sock).expect("tokio datagram"),
+                );
+                let (_read_fd, write_fd) = create_readiness_pipe().expect("pipe");
+                {
+                    let mut inner = ctx.inner.write().await;
+                    inner.handover_in_progress = true;
+                    inner.handover_pid = Some(session.pid());
+                    inner.handover_exited = false;
+                }
+                let dropper = std::thread::spawn(move || {
+                    let mut buf = [0u8; 10240];
+                    let _ = crate::session::worker::ParentToSessionChild::recv_with_fd(
+                        &child_sock,
+                        &mut buf,
+                    );
+                    drop(child_sock);
+                });
+                let res = ctx
+                    .await_handover_start(
+                        &mut session,
+                        TerminalMode::Stdin,
+                        write_fd,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                dropper.join().expect("join");
+                assert!(matches!(res, Err((_, false))));
+                ctx.inner.write().await.finish_handover();
+                assert!(!ctx.inner.read().await.handover_in_progress);
+                // Login is no longer locked out (create_session succeeds instead of rejecting
+                // with "a session handover is already in progress").
+                ctx.create_session("alice".into())
+                    .await
+                    .expect("create_session must not be locked out after aborted handover");
+                let _ = ctx.cancel().await;
+
+                // 2. Worker reaped by check_children() while socket fd still open:
+                // handover_notify wakes await_handover_start immediately.
+                let (parent_sock2, _child_sock2_held_open) =
+                    crate::session::worker::create_worker_socketpair().expect("socketpair2");
+                parent_sock2.set_nonblocking(true).expect("nonblocking2");
+                let worker_proc = Command::new("/bin/sh")
+                    .args(["-c", "sleep 0.03; exit 1"])
+                    .spawn()
+                    .expect("spawn dying worker");
+                let worker_pid = Pid::from_raw(worker_proc.id() as i32);
+                let mut session2 = Session::from_test_socket(
+                    worker_pid,
+                    tokio::net::UnixDatagram::from_std(parent_sock2).expect("tokio datagram2"),
+                );
+                let (_read_fd2, write_fd2) = create_readiness_pipe().expect("pipe2");
+                {
+                    let mut inner = ctx.inner.write().await;
+                    inner.handover_in_progress = true;
+                    inner.handover_pid = Some(worker_pid);
+                    inner.handover_exited = false;
+                }
+                let ctx_reap = Rc::clone(&ctx);
+                let reaper = tokio::task::spawn_local(async move {
+                    loop {
+                        ctx_reap.check_children().await.expect("check_children");
+                        if ctx_reap.inner.read().await.handover_exited {
+                            break;
+                        }
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                });
+                let start = Instant::now();
+                let res2 = ctx
+                    .await_handover_start(
+                        &mut session2,
+                        TerminalMode::Stdin,
+                        write_fd2,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                let _ = reaper.await;
+                std::mem::forget(worker_proc);
+                assert!(matches!(res2, Err((_, false))));
+                assert!(start.elapsed() < Duration::from_secs(2));
+                ctx.inner.write().await.finish_handover();
+
+                // 3. Safety timeout aborts wedged worker handover.
+                let (parent_sock3, _child_sock3_held_open) =
+                    crate::session::worker::create_worker_socketpair().expect("socketpair3");
+                parent_sock3.set_nonblocking(true).expect("nonblocking3");
+                let mut session3 = Session::from_test_socket(
+                    Pid::from_raw(999_992),
+                    tokio::net::UnixDatagram::from_std(parent_sock3).expect("tokio datagram3"),
+                );
+                let (_read_fd3, write_fd3) = create_readiness_pipe().expect("pipe3");
+                {
+                    let mut inner = ctx.inner.write().await;
+                    inner.handover_in_progress = true;
+                    inner.handover_pid = Some(session3.pid());
+                    inner.handover_exited = false;
+                }
+                let res3 = ctx
+                    .await_handover_start(
+                        &mut session3,
+                        TerminalMode::Stdin,
+                        write_fd3,
+                        Duration::from_millis(40),
+                    )
+                    .await;
+                assert!(matches!(res3, Err((_, true))));
+                ctx.inner.write().await.finish_handover();
+
+                let _ = greeter_proc.kill();
+                let _ = greeter_proc.wait();
+                ctx.inner.write().await.current = None;
+                drain_test_children();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn check_children_restores_vt_text_mode_on_abnormal_user_exit() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
+        let ctx = make_test_context(true);
+        let mut user_proc = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .spawn()
+            .expect("spawn dummy user session");
+        let user_pid = Pid::from_raw(user_proc.id() as i32);
+
+        {
+            let mut inner = ctx.inner.write().await;
+            inner.current = Some(SessionChildSet::user(
+                SessionChild {
+                    task: user_pid,
+                    sub_task: user_pid,
+                },
+                Some("/dev/tty99-test".into()),
+            ));
+        }
+
+        RECORDED_VT_RESTORES.with(|v| v.borrow_mut().clear());
+        let _ = user_proc.kill();
+        std::mem::forget(user_proc);
+
+        // Give the kernel a brief moment to mark the SIGKILLed child as a zombie.
+        for _ in 0..50 {
+            let _ = ctx.check_children().await;
+            if ctx.inner.read().await.current.is_none() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(ctx.inner.read().await.current.is_none());
+        let restored = RECORDED_VT_RESTORES.with(|v| v.borrow().clone());
+        assert_eq!(restored, vec!["/dev/tty99-test".to_string()]);
+        drain_test_children();
     }
 }

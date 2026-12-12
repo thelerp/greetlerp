@@ -5,6 +5,7 @@ use std::{
         io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         net::UnixDatagram,
     },
+    path::Path,
 };
 
 use nix::{
@@ -158,6 +159,9 @@ impl<'a> ParentToSessionChild<'a> {
         data: &'a mut [u8; 10240],
     ) -> Result<ParentToSessionChild<'a>, Error> {
         let len = sock.recv(&mut data[..])?;
+        if len == 0 {
+            return Err("parent closed connection unexpectedly".into());
+        }
         let msg = serde_json::from_slice(&data[..len])?;
         Ok(msg)
     }
@@ -167,9 +171,34 @@ impl<'a> ParentToSessionChild<'a> {
         data: &'a mut [u8; 10240],
     ) -> Result<(ParentToSessionChild<'a>, Option<OwnedFd>), Error> {
         let (len, received_fd) = recv_msg_with_fd(sock.as_raw_fd(), &mut data[..])?;
+        if len == 0 {
+            return Err("parent closed connection unexpectedly".into());
+        }
         let msg = serde_json::from_slice(&data[..len])?;
         Ok((msg, received_fd))
     }
+}
+
+pub(crate) fn create_worker_socketpair() -> Result<(UnixDatagram, UnixDatagram), Error> {
+    let mut fds = [0 as RawFd; 2];
+    let res = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if res != 0 {
+        return Err(format!(
+            "could not create socketpair: {}",
+            std::io::Error::last_os_error()
+        )
+        .into());
+    }
+    let parent = unsafe { UnixDatagram::from_raw_fd(fds[0]) };
+    let child = unsafe { UnixDatagram::from_raw_fd(fds[1]) };
+    Ok((parent, child))
 }
 
 /// Send a datagram payload together with a single file descriptor over a Unix
@@ -209,7 +238,7 @@ pub(crate) fn send_msg_with_fd(sock_fd: RawFd, payload: &[u8], fd: RawFd) -> std
         );
     }
 
-    let n = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+    let n = unsafe { libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL) };
     if n < 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -502,14 +531,7 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
 
         // Prepare some strings in C format that we'll need.
         let cusername = CString::new(user.name)?;
-        let command = if source_profile {
-            format!(
-                "[ -f /etc/profile ] && . /etc/profile; [ -f $HOME/.profile ] && . $HOME/.profile; exec {}",
-                cmd.join(" ")
-            )
-        } else {
-            format!("exec {}", cmd.join(" "))
-        };
+        let sh_argv = build_sh_argv(&cmd, source_profile)?;
 
         // Extract PAM environment for use with execve below.
         let pamenvlist = rb.pam.getenvlist()?;
@@ -560,18 +582,7 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
                 }
 
                 // Run
-                let cpath = CString::new("/bin/sh").unwrap();
-
-                execve(
-                    &cpath,
-                    &[
-                        &cpath,
-                        &CString::new("-c").unwrap(),
-                        &CString::new(command).unwrap(),
-                    ],
-                    &envvec,
-                )
-                .expect("unable to exec");
+                execve(&sh_argv[0], &sh_argv, &envvec).expect("unable to exec");
 
                 unreachable!("after exec");
             }
@@ -588,7 +599,7 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
 
     // Signal the inner PID to the parent process.
     SessionChildToParent::FinalChildPid(child.as_raw() as u64).send(sock)?;
-    sock.shutdown(std::net::Shutdown::Both)?;
+    let _ = sock.shutdown(std::net::Shutdown::Both);
 
     // Set our parent death signal. setsid above resets the signal, hence our
     // late assignment, which is why we do this here.
@@ -618,6 +629,35 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     pam.end()?;
 
     Ok(())
+}
+
+pub(crate) fn build_sh_argv(cmd: &[String], source_profile: bool) -> Result<Vec<CString>, Error> {
+    if cmd.is_empty() {
+        return Err("empty session command".into());
+    }
+    let profile_prefix = if source_profile {
+        "[ -f /etc/profile ] && . /etc/profile; [ -f \"$HOME/.profile\" ] && . \"$HOME/.profile\"; "
+    } else {
+        ""
+    };
+    // Multi-element commands are already split into argv tokens (e.g. from .desktop Exec=);
+    // single-element commands that point to a file path on disk are also executed directly
+    // without shell word-splitting, while single-element shell command-lines (config.toml /
+    // agreety) keep POSIX `sh -c` parsing.
+    let use_argv = cmd.len() > 1 || Path::new(&cmd[0]).is_file();
+    let mut argv = Vec::with_capacity(if use_argv { 4 + cmd.len() } else { 3 });
+    argv.push(CString::new("/bin/sh")?);
+    argv.push(CString::new("-c")?);
+    if use_argv {
+        argv.push(CString::new(format!("{profile_prefix}exec \"$@\""))?);
+        argv.push(CString::new("--")?);
+        for arg in cmd {
+            argv.push(CString::new(arg.as_str())?);
+        }
+    } else {
+        argv.push(CString::new(format!("{profile_prefix}exec {}", cmd[0]))?);
+    }
+    Ok(argv)
 }
 
 pub fn main(sock: &UnixDatagram) -> Result<(), Error> {
@@ -652,7 +692,7 @@ mod tests {
 
     #[test]
     fn start_message_scm_rights_roundtrip_and_cloexec() {
-        let (parent, child) = UnixDatagram::pair().expect("socketpair");
+        let (parent, child) = create_worker_socketpair().expect("socketpair");
 
         let mut pipe_fds = [0 as RawFd; 2];
         assert_eq!(
@@ -793,5 +833,82 @@ mod tests {
         let res = run_with_session_rollback(&mut rb, |_rb| Ok(42));
         assert_eq!(res.unwrap(), 42);
         assert!(rb.events.is_empty());
+    }
+
+    #[test]
+    fn seqpacket_socketpair_delivers_eof_on_peer_drop() {
+        let (parent, child) = create_worker_socketpair().expect("socketpair");
+        drop(parent);
+        let mut buf = [0u8; 10240];
+        let err = ParentToSessionChild::recv(&child, &mut buf).unwrap_err();
+        assert!(
+            err.to_string().contains("closed connection"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn build_sh_argv_preserves_spaces_and_metacharacters() {
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf '%s|%s' \"$1\" \"$2\"".to_string(),
+            "_".to_string(),
+            "hello world; $(id)".to_string(),
+            "a'b\"c $HOME".to_string(),
+        ];
+        let argv = build_sh_argv(&cmd, false).expect("argv");
+        let strs: Vec<&str> = argv.iter().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(
+            strs,
+            vec![
+                "/bin/sh",
+                "-c",
+                "exec \"$@\"",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf '%s|%s' \"$1\" \"$2\"",
+                "_",
+                "hello world; $(id)",
+                "a'b\"c $HOME",
+            ]
+        );
+        let out = std::process::Command::new(strs[0])
+            .args(&strs[1..])
+            .output()
+            .expect("run sh");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "hello world; $(id)|a'b\"c $HOME"
+        );
+
+        let profile_argv = build_sh_argv(&cmd, true).expect("profile argv");
+        assert!(profile_argv[2]
+            .to_str()
+            .unwrap()
+            .ends_with("exec \"$@\""));
+        assert_eq!(profile_argv[3].to_str().unwrap(), "--");
+
+        let single_shell = build_sh_argv(&["agreety --cmd /bin/sh".into()], false).expect("shell");
+        assert_eq!(
+            single_shell.iter().map(|s| s.to_str().unwrap()).collect::<Vec<_>>(),
+            vec!["/bin/sh", "-c", "exec agreety --cmd /bin/sh"]
+        );
+
+        let dir = std::env::temp_dir().join(format!("greetd-exec-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spaced_bin = dir.join("my session");
+        std::fs::write(&spaced_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let single_file = build_sh_argv(&[spaced_bin.to_string_lossy().into_owned()], false)
+            .expect("spaced file");
+        assert_eq!(single_file[2].to_str().unwrap(), "exec \"$@\"");
+        assert_eq!(single_file[3].to_str().unwrap(), "--");
+        assert_eq!(single_file[4].to_str().unwrap(), spaced_bin.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(build_sh_argv(&[], false).is_err());
     }
 }

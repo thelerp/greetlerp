@@ -1,9 +1,6 @@
 use std::{
     ffi::CString,
-    os::unix::{
-        io::{AsRawFd, OwnedFd},
-        net::UnixDatagram,
-    },
+    os::unix::io::{AsRawFd, OwnedFd},
     time::{Duration, Instant},
 };
 
@@ -21,8 +18,8 @@ use async_trait::async_trait;
 use tokio::{io::Interest, net::UnixDatagram as TokioUnixDatagram, time::sleep};
 
 use super::worker::{
-    send_msg_with_fd, AuthMessageType, ParentToSessionChild, SessionChildToParent, SessionClass,
-    TerminalMode,
+    create_worker_socketpair, send_msg_with_fd, AuthMessageType, ParentToSessionChild,
+    SessionChildToParent, SessionClass, TerminalMode,
 };
 use crate::{error::Error, scrambler::Scrambler};
 
@@ -57,6 +54,9 @@ impl AsyncRecv<SessionChildToParent> for SessionChildToParent {
             .recv(&mut data[..])
             .await
             .map_err(|e| format!("unable to recieve message: {e}"))?;
+        if len == 0 {
+            return Err("session worker closed connection unexpectedly".into());
+        }
         let msg = serde_json::from_slice(&data[..len])
             .map_err(|e| format!("unable to deserialize message: {e}"))?;
         Ok(msg)
@@ -131,9 +131,8 @@ pub struct Session {
 impl Session {
     /// Create a session started as an external process.
     pub fn new_external() -> Result<Session, Error> {
-        // Pipe used to communicate the true PID of the final child.
-        let (parentfd, childfd) =
-            UnixDatagram::pair().map_err(|e| format!("could not create pipe: {e}"))?;
+        // SOCK_SEQPACKET preserves message boundaries and delivers EOF on peer death.
+        let (parentfd, childfd) = create_worker_socketpair()?;
 
         let raw_child = childfd.as_raw_fd();
         let mut cur_flags = FdFlag::from_bits_retain(fcntl(raw_child, FcntlArg::F_GETFD)?);
@@ -172,6 +171,15 @@ impl Session {
     /// Return the PID of the session worker process.
     pub fn pid(&self) -> Pid {
         self.task
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_socket(task: Pid, sock: TokioUnixDatagram) -> Self {
+        Self {
+            task,
+            sock,
+            last_msg: None,
+        }
     }
 
     /// Initiates the session, which will cause authentication to begin.
@@ -330,11 +338,37 @@ impl Session {
             };
         };
 
-        self.sock.shutdown(std::net::Shutdown::Both)?;
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
 
         Ok(SessionChild {
             task: self.task,
             sub_task,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_with_returns_error_when_worker_dies_and_closes_socket() {
+        let (parent, child) = create_worker_socketpair().expect("socketpair");
+        parent.set_nonblocking(true).expect("nonblocking");
+        let sock = TokioUnixDatagram::from_std(parent).expect("tokio datagram");
+        let mut session = Session::from_test_socket(Pid::from_raw(999_999), sock);
+
+        // Simulate worker crashing right after receiving Start.
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 10240];
+            let _ = ParentToSessionChild::recv(&child, &mut buf);
+            drop(child);
+        });
+
+        let res = tokio::time::timeout(Duration::from_secs(2), session.start_with(None, None))
+            .await
+            .expect("start_with must not hang when worker closes socket");
+        assert!(res.is_err(), "start_with must fail when worker exits");
+        handle.join().expect("join");
     }
 }

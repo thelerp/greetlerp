@@ -128,6 +128,16 @@ pub struct Session {
     last_msg: Option<SessionChildToParent>,
 }
 
+fn wrap_parent_socket(parentfd: std::os::unix::net::UnixDatagram) -> Result<TokioUnixDatagram, Error> {
+    // TokioUnixDatagram::from_std requires the socket to be non-blocking;
+    // otherwise recv().await blocks the Tokio runtime thread and defeats
+    // handover timeouts and SIGCHLD handling.
+    parentfd
+        .set_nonblocking(true)
+        .map_err(|e| format!("unable to set session socket non-blocking: {e}"))?;
+    Ok(TokioUnixDatagram::from_std(parentfd)?)
+}
+
 impl Session {
     /// Create a session started as an external process.
     pub fn new_external() -> Result<Session, Error> {
@@ -163,7 +173,7 @@ impl Session {
 
         Ok(Session {
             task: child,
-            sock: TokioUnixDatagram::from_std(parentfd)?,
+            sock: wrap_parent_socket(parentfd)?,
             last_msg: None,
         })
     }
@@ -370,5 +380,24 @@ mod tests {
             .expect("start_with must not hang when worker closes socket");
         assert!(res.is_err(), "start_with must fail when worker exits");
         handle.join().expect("join");
+    }
+
+    #[tokio::test]
+    async fn wrap_parent_socket_is_nonblocking_so_timeout_fires_when_worker_wedges() {
+        let (parent, _child) = create_worker_socketpair().expect("socketpair");
+        let sock = wrap_parent_socket(parent).expect("wrap_parent_socket");
+        let mut session = Session::from_test_socket(Pid::from_raw(999_998), sock);
+
+        // Worker holds its end open without responding (e.g. wedged in VT_WAITACTIVE):
+        // start_with must yield to Tokio so the handover timeout actually fires.
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(100),
+            session.start_with(None, None),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "start_with must yield asynchronously instead of blocking Tokio runtime"
+        );
     }
 }

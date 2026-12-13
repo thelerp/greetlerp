@@ -60,15 +60,17 @@ impl SessionClass {
     }
 }
 
-/// Returns true if the session environment explicitly targets a graphical session
-/// (Wayland or X11). Checks the last `XDG_SESSION_TYPE=` entry to match `putenv`
-/// semantics so untyped or `tty` sessions always stay in `KD_TEXT`.
-pub fn is_graphical_env(env: &[String]) -> bool {
+/// Returns true if the session environment explicitly targets a Wayland session.
+/// Checks the last `XDG_SESSION_TYPE=` entry to match `putenv` semantics.
+/// Seamless 2-VT `KD_GRAPHICS` handover + Frame-1 readiness FD is Wayland-only;
+/// X11 sessions (`startx`/`Xorg`) need a clean `KD_TEXT` VT after the greeter
+/// compositor has released DRM.
+pub fn is_wayland_env(env: &[String]) -> bool {
     let last_type = env
         .iter()
         .rev()
         .find_map(|e| e.strip_prefix("XDG_SESSION_TYPE="));
-    matches!(last_type, Some("wayland" | "x11"))
+    matches!(last_type, Some("wayland"))
 }
 
 /// Returns true if the target VT should be placed into `KD_GRAPHICS` instead of
@@ -77,7 +79,7 @@ pub(crate) fn should_use_graphics(graphics: bool, class: &SessionClass, env: &[S
     graphics
         && match class {
             SessionClass::Greeter => true,
-            SessionClass::User => is_graphical_env(env),
+            SessionClass::User => is_wayland_env(env),
         }
 }
 
@@ -674,17 +676,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graphical_env_allowlist() {
-        assert!(is_graphical_env(&["XDG_SESSION_TYPE=wayland".into()]));
-        assert!(is_graphical_env(&["XDG_SESSION_TYPE=x11".into()]));
-        assert!(!is_graphical_env(&["XDG_SESSION_TYPE=tty".into()]));
-        assert!(!is_graphical_env(&[]));
-        assert!(!is_graphical_env(&["FOO=bar".into()]));
-        assert!(!is_graphical_env(&[
+    fn wayland_env_allowlist() {
+        assert!(is_wayland_env(&["XDG_SESSION_TYPE=wayland".into()]));
+        assert!(!is_wayland_env(&["XDG_SESSION_TYPE=x11".into()]));
+        assert!(!is_wayland_env(&["XDG_SESSION_TYPE=tty".into()]));
+        assert!(!is_wayland_env(&[]));
+        assert!(!is_wayland_env(&["FOO=bar".into()]));
+        assert!(!is_wayland_env(&[
             "XDG_SESSION_TYPE=wayland".into(),
             "XDG_SESSION_TYPE=tty".into(),
         ]));
-        assert!(is_graphical_env(&[
+        assert!(!is_wayland_env(&[
+            "XDG_SESSION_TYPE=wayland".into(),
+            "XDG_SESSION_TYPE=x11".into(),
+        ]));
+        assert!(is_wayland_env(&[
             "XDG_SESSION_TYPE=tty".into(),
             "XDG_SESSION_TYPE=wayland".into(),
         ]));
@@ -755,12 +761,14 @@ mod tests {
     #[test]
     fn should_use_graphics_matrix() {
         let wayland = vec!["XDG_SESSION_TYPE=wayland".to_string()];
+        let x11 = vec!["XDG_SESSION_TYPE=x11".to_string()];
         let tty = vec!["XDG_SESSION_TYPE=tty".to_string()];
         let empty: Vec<String> = vec![];
 
         assert!(should_use_graphics(true, &SessionClass::Greeter, &empty));
         assert!(!should_use_graphics(false, &SessionClass::Greeter, &wayland));
         assert!(should_use_graphics(true, &SessionClass::User, &wayland));
+        assert!(!should_use_graphics(true, &SessionClass::User, &x11));
         assert!(!should_use_graphics(true, &SessionClass::User, &empty));
         assert!(!should_use_graphics(true, &SessionClass::User, &tty));
         assert!(!should_use_graphics(false, &SessionClass::User, &wayland));

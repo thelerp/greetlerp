@@ -1,6 +1,9 @@
 use std::{os::unix::fs::PermissionsExt, path::Path, rc::Rc};
 
-use nix::unistd::{chown, getpid, Gid, Uid};
+use nix::{
+    sys::stat::{umask, Mode},
+    unistd::{chown, getpid, Gid, Uid},
+};
 use tokio::{
     net::{UnixListener, UnixStream},
     signal::unix::{signal, SignalKind},
@@ -180,6 +183,14 @@ fn pam_service_exists(service: &str) -> bool {
         || Path::new(&format!("/usr/lib/pam.d/{}", service)).exists()
 }
 
+struct UmaskGuard(Mode);
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        umask(self.0);
+    }
+}
+
 // Listener is a convenience wrapper for creating the UnixListener we need, and
 // for providing cleanup on Drop.
 struct Listener(UnixListener);
@@ -187,14 +198,22 @@ struct Listener(UnixListener);
 impl Listener {
     fn create(uid: Uid, gid: Gid) -> Result<(String, Listener), Error> {
         let path = format!("/run/greetd-{}.sock", getpid().as_raw());
-        let _ = std::fs::remove_file(&path);
-        let listener =
-            UnixListener::bind(&path).map_err(|e| format!("unable to open listener: {e}"))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        let listener = Self::create_at(&path, uid, gid)?;
+        Ok((path, listener))
+    }
+
+    fn create_at(path: &str, uid: Uid, gid: Gid) -> Result<Listener, Error> {
+        let _ = std::fs::remove_file(path);
+        let listener = {
+            // Tighten umask before bind so the socket is never briefly world-connectable.
+            let _umask_guard = UmaskGuard(umask(Mode::from_bits_truncate(0o077)));
+            Listener(UnixListener::bind(path).map_err(|e| format!("unable to open listener: {e}"))?)
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("unable to chmod greetd socket at {path}: {e}"))?;
-        chown(path.as_str(), Some(uid), Some(gid))
+        chown(path, Some(uid), Some(gid))
             .map_err(|e| format!("unable to chown greetd socket at {path}: {e}"))?;
-        Ok((path, Listener(listener)))
+        Ok(listener)
     }
 }
 
@@ -297,7 +316,11 @@ pub async fn main(config: Config) -> Result<(), Error> {
                     let client_ctx = ctx.clone();
                     task::spawn_local(async move {
                         if let Err(e) = client_handler(&client_ctx, stream).await {
-                            client_ctx.cancel().await.expect("unable to cancel session");
+                            if let Err(cancel_err) = client_ctx.cancel().await {
+                                eprintln!(
+                                    "unable to cancel session after client error: {cancel_err}"
+                                );
+                            }
                             eprintln!("client loop failed: {e}");
                         }
                     });
@@ -318,4 +341,33 @@ pub async fn main(config: Config) -> Result<(), Error> {
     }
 
     loop_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn listener_create_at_sets_0600_and_restores_umask() {
+        let dir = std::env::temp_dir().join(format!("greetd-sock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("greetd.sock");
+        let sock_str = sock_path.to_str().unwrap();
+
+        let prev = umask(Mode::from_bits_truncate(0o022));
+        let uid = nix::unistd::getuid();
+        let gid = nix::unistd::getgid();
+        {
+            let listener = Listener::create_at(sock_str, uid, gid).expect("create_at");
+            let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let current_umask = umask(Mode::from_bits_truncate(0o022));
+            assert_eq!(current_umask, Mode::from_bits_truncate(0o022));
+            drop(listener);
+        }
+        assert!(!sock_path.exists());
+        umask(prev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

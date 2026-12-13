@@ -24,7 +24,8 @@ use crate::{
     session::{
         interface::{Session, SessionChild, SessionState},
         worker::{
-            is_wayland_env, AuthMessageType as SessAuthMessageType, SessionClass, TerminalMode,
+            is_seamless_handover_env, AuthMessageType as SessAuthMessageType, SessionClass,
+            TerminalMode,
         },
     },
     terminal::Terminal,
@@ -340,7 +341,10 @@ impl Context {
 
     fn unauthenticated_session_env(&self, class: &SessionClass) -> Vec<String> {
         if matches!(class, SessionClass::User) && self.seamless_vt_enabled() {
-            vec!["XDG_SESSION_TYPE=wayland".to_string()]
+            vec![
+                "XDG_SESSION_TYPE=wayland".to_string(),
+                "GREETD_SEAMLESS_HANDOVER=1".to_string(),
+            ]
         } else {
             vec![]
         }
@@ -588,7 +592,8 @@ impl Context {
         match &mut session {
             Some(s) => match s.session.get_state().await? {
                 SessionState::Ready => {
-                    let want_seamless = self.seamless_vt_enabled() && is_wayland_env(&env);
+                    let want_seamless =
+                        self.seamless_vt_enabled() && is_seamless_handover_env(&env);
 
                     // Send our arguments to the session.
                     s.session.send_args(cmd, env).await?;
@@ -1284,8 +1289,14 @@ mod tests {
 
         let seamless_ctx = make_term_ctx(true);
         let initial_env = seamless_ctx.unauthenticated_session_env(&SessionClass::User);
-        assert_eq!(initial_env, vec!["XDG_SESSION_TYPE=wayland".to_string()]);
-        assert!(is_wayland_env(&initial_env));
+        assert_eq!(
+            initial_env,
+            vec![
+                "XDG_SESSION_TYPE=wayland".to_string(),
+                "GREETD_SEAMLESS_HANDOVER=1".to_string()
+            ]
+        );
+        assert!(is_seamless_handover_env(&initial_env));
         assert!(crate::session::worker::should_use_graphics(
             true,
             &SessionClass::User,
@@ -1298,7 +1309,7 @@ mod tests {
         let non_seamless_ctx = make_term_ctx(false);
         let tty_env = non_seamless_ctx.unauthenticated_session_env(&SessionClass::User);
         assert!(tty_env.is_empty());
-        assert!(!is_wayland_env(&tty_env));
+        assert!(!is_seamless_handover_env(&tty_env));
         assert!(!crate::session::worker::should_use_graphics(
             false,
             &SessionClass::User,

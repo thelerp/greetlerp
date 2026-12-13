@@ -39,6 +39,20 @@ impl Drop for Terminal {
     }
 }
 
+/// Returns true when the currently active VT is wedged in Linux's broken
+/// `VT_AUTO + KD_GRAPHICS` state (e.g. a crashed compositor died, the kernel
+/// reset `vt_mode` to `VT_AUTO`, and `KD_GRAPHICS` remained set). Switching
+/// away from such a VT hangs `VT_WAITACTIVE` indefinitely unless `KD_TEXT` is
+/// restored first (matching GDM `fix_terminal_vt_mode` and SDDM `fixVtMode`).
+fn needs_vt_auto_graphics_repair(
+    active_vt: Option<usize>,
+    target_vt: usize,
+    vt_mode: u8,
+    kd_mode: i32,
+) -> bool {
+    active_vt != Some(target_vt) && vt_mode == ioctl::VT_AUTO && kd_mode == ioctl::KDGRAPHICS
+}
+
 fn ttyname_r(fd: RawFd) -> Result<String, Error> {
     let mut arr: [u8; 32] = [0; 32];
     let buf = (&raw mut arr[0]).cast::<libc::c_char>();
@@ -136,6 +150,54 @@ impl Terminal {
         }
     }
 
+    /// Query the kernel display mode (`KDTEXT` or `KDGRAPHICS`) on this VT.
+    fn kd_getmode(&self) -> Result<i32, Error> {
+        let mut mode: libc::c_int = 0;
+        let ret = unsafe { ioctl::kd_getmode(self.fd, &raw mut mode) };
+        if let Err(v) = ret {
+            Err(format!("terminal: unable to get kernel display mode: {v}").into())
+        } else {
+            Ok(mode)
+        }
+    }
+
+    /// Query the VT switching mode (`VT_AUTO` / `VT_PROCESS`) on this VT.
+    fn vt_getmode(&self) -> Result<ioctl::vt_mode, Error> {
+        let mut mode = ioctl::vt_mode {
+            mode: 0,
+            waitv: 0,
+            relsig: 0,
+            acqsig: 0,
+            frsig: 0,
+        };
+        let ret = unsafe { ioctl::vt_getmode(self.fd, &raw mut mode) };
+        if let Err(v) = ret {
+            Err(format!("terminal: unable to get vt mode: {v}").into())
+        } else {
+            Ok(mode)
+        }
+    }
+
+    /// Best-effort repair of `/dev/tty0` if a crashed compositor or previous DM
+    /// left the active VT wedged in `VT_AUTO + KD_GRAPHICS`. Never disturbs a
+    /// live compositor holding `VT_PROCESS`, and never modifies `target_vt`.
+    fn repair_active_vt_if_wedged(target_vt: usize) {
+        let Ok(active_term) = Terminal::open("/dev/tty0") else {
+            return;
+        };
+        let active_vt = active_term.vt_get_current().ok();
+        let (Ok(vt_mode), Ok(kd_mode)) = (active_term.vt_getmode(), active_term.kd_getmode()) else {
+            return;
+        };
+        if needs_vt_auto_graphics_repair(active_vt, target_vt, vt_mode.mode, kd_mode) {
+            eprintln!(
+                "terminal: active VT {:?} stuck in VT_AUTO + KD_GRAPHICS; resetting to KD_TEXT before switching to VT {target_vt}",
+                active_vt
+            );
+            let _ = active_term.kd_setmode(KdMode::Text);
+        }
+    }
+
     /// Set a VT mode, switch to the VT and wait for its activation. On Linux,
     /// this will use `VT_SETACTIVATE`, which will both set the mode and switch
     /// to the VT under the kernel console lock. On other platforms,
@@ -143,6 +205,7 @@ impl Terminal {
     /// `VT_WAITACTIVE` is used to wait for shell activation.
     pub fn vt_setactivate(&self, target_vt: usize) -> Result<(), Error> {
         if cfg!(target_os = "linux") {
+            Self::repair_active_vt_if_wedged(target_vt);
             let arg = ioctl::vt_setactivate {
                 console: target_vt as u32,
                 mode: ioctl::vt_mode {
@@ -233,5 +296,52 @@ impl Terminal {
             Err(e) => Err(format!("terminal: unable to take controlling terminal: {e}").into()),
             Ok(_) => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ioctl, needs_vt_auto_graphics_repair};
+
+    #[test]
+    fn repairs_wedged_vt_auto_kd_graphics_on_other_vt() {
+        assert!(needs_vt_auto_graphics_repair(
+            Some(1),
+            2,
+            ioctl::VT_AUTO,
+            ioctl::KDGRAPHICS,
+        ));
+        // Unknown active VT number still repairs when stuck in VT_AUTO + KD_GRAPHICS.
+        assert!(needs_vt_auto_graphics_repair(
+            None,
+            2,
+            ioctl::VT_AUTO,
+            ioctl::KDGRAPHICS,
+        ));
+    }
+
+    #[test]
+    fn does_not_disturb_live_compositor_or_text_vt_or_target_vt() {
+        // Live compositor managing its VT via VT_PROCESS (seamless handover).
+        assert!(!needs_vt_auto_graphics_repair(
+            Some(1),
+            2,
+            ioctl::VT_PROCESS,
+            ioctl::KDGRAPHICS,
+        ));
+        // Normal text VT.
+        assert!(!needs_vt_auto_graphics_repair(
+            Some(1),
+            2,
+            ioctl::VT_AUTO,
+            ioctl::KDTEXT,
+        ));
+        // Already on target VT: never clobber KD_GRAPHICS on the target itself.
+        assert!(!needs_vt_auto_graphics_repair(
+            Some(2),
+            2,
+            ioctl::VT_AUTO,
+            ioctl::KDGRAPHICS,
+        ));
     }
 }

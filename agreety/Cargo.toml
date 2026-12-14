@@ -9,7 +9,7 @@ repository = "https://github.com/thelerp/greetlerp"
 [dependencies]
 greetd_ipc = { path = "../greetd_ipc", features = ["sync-codec"]}
 inish = { path = "../inish"}
-rpassword = "5.0"
+rpassword = "7.5"
 getopts = "0.2"
 enquote = "1.1"
 nix = "0.28"

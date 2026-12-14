@@ -186,7 +186,8 @@ impl Terminal {
             return;
         };
         let active_vt = active_term.vt_get_current().ok();
-        let (Ok(vt_mode), Ok(kd_mode)) = (active_term.vt_getmode(), active_term.kd_getmode()) else {
+        let (Ok(vt_mode), Ok(kd_mode)) = (active_term.vt_getmode(), active_term.kd_getmode())
+        else {
             return;
         };
         if needs_vt_auto_graphics_repair(active_vt, target_vt, vt_mode.mode, kd_mode) {

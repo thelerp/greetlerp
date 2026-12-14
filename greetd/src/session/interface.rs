@@ -93,7 +93,12 @@ impl SessionChild {
             return;
         }
         self.kill();
-        wait_for_exit(self.task, Duration::from_millis(500), Duration::from_millis(10)).await;
+        wait_for_exit(
+            self.task,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .await;
     }
 }
 
@@ -128,7 +133,9 @@ pub struct Session {
     last_msg: Option<SessionChildToParent>,
 }
 
-fn wrap_parent_socket(parentfd: std::os::unix::net::UnixDatagram) -> Result<TokioUnixDatagram, Error> {
+fn wrap_parent_socket(
+    parentfd: std::os::unix::net::UnixDatagram,
+) -> Result<TokioUnixDatagram, Error> {
     // TokioUnixDatagram::from_std requires the socket to be non-blocking;
     // otherwise recv().await blocks the Tokio runtime thread and defeats
     // handover timeouts and SIGCHLD handling.
@@ -390,11 +397,8 @@ mod tests {
 
         // Worker holds its end open without responding (e.g. wedged in VT_WAITACTIVE):
         // start_with must yield to Tokio so the handover timeout actually fires.
-        let timed_out = tokio::time::timeout(
-            Duration::from_millis(100),
-            session.start_with(None, None),
-        )
-        .await;
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(100), session.start_with(None, None)).await;
         assert!(
             timed_out.is_err(),
             "start_with must yield asynchronously instead of blocking Tokio runtime"

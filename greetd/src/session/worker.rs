@@ -211,7 +211,11 @@ pub(crate) fn create_worker_socketpair() -> Result<(UnixDatagram, UnixDatagram),
 
 /// Send a datagram payload together with a single file descriptor over a Unix
 /// socket via `SCM_RIGHTS`.
-pub(crate) fn send_msg_with_fd(sock_fd: RawFd, payload: &[u8], fd: RawFd) -> std::io::Result<usize> {
+pub(crate) fn send_msg_with_fd(
+    sock_fd: RawFd,
+    payload: &[u8],
+    fd: RawFd,
+) -> std::io::Result<usize> {
     #[repr(C)]
     union CmsgBuf {
         buf: [u8; 64],
@@ -396,7 +400,7 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     // Add GREETD_SOCK if this is a greeter session - we do this early as we are about to reuse the
     // buffer, invalidating our borrow.
     if let SessionClass::Greeter = class {
-        pam.putenv(&format!("GREETD_SOCK={}", &listener_path))?;
+        pam.putenv(&format!("GREETD_SOCK={listener_path}"))?;
         if matches!(tty, TerminalMode::Terminal { graphics: true, .. }) {
             pam.putenv("GREETD_SEAMLESS_HANDOVER=1")?;
         }
@@ -789,13 +793,29 @@ mod tests {
         let empty: Vec<String> = vec![];
 
         assert!(should_use_graphics(true, &SessionClass::Greeter, &empty));
-        assert!(!should_use_graphics(false, &SessionClass::Greeter, &seamless_wayland));
-        assert!(should_use_graphics(true, &SessionClass::User, &seamless_wayland));
-        assert!(!should_use_graphics(true, &SessionClass::User, &plain_wayland));
+        assert!(!should_use_graphics(
+            false,
+            &SessionClass::Greeter,
+            &seamless_wayland
+        ));
+        assert!(should_use_graphics(
+            true,
+            &SessionClass::User,
+            &seamless_wayland
+        ));
+        assert!(!should_use_graphics(
+            true,
+            &SessionClass::User,
+            &plain_wayland
+        ));
         assert!(!should_use_graphics(true, &SessionClass::User, &x11));
         assert!(!should_use_graphics(true, &SessionClass::User, &empty));
         assert!(!should_use_graphics(true, &SessionClass::User, &tty));
-        assert!(!should_use_graphics(false, &SessionClass::User, &seamless_wayland));
+        assert!(!should_use_graphics(
+            false,
+            &SessionClass::User,
+            &seamless_wayland
+        ));
     }
 
     struct MockRollback {
@@ -836,9 +856,8 @@ mod tests {
             switched_to_graphics: true,
             events: vec![],
         };
-        let res: Result<(), Error> = run_with_session_rollback(&mut rb, |_rb| {
-            Err("unable to fork: EAGAIN".into())
-        });
+        let res: Result<(), Error> =
+            run_with_session_rollback(&mut rb, |_rb| Err("unable to fork: EAGAIN".into()));
         assert!(res.is_err());
         assert_eq!(rb.events, vec!["kd_text", "pam_close_and_end"]);
     }
@@ -918,15 +937,15 @@ mod tests {
         );
 
         let profile_argv = build_sh_argv(&cmd, true).expect("profile argv");
-        assert!(profile_argv[2]
-            .to_str()
-            .unwrap()
-            .ends_with("exec \"$@\""));
+        assert!(profile_argv[2].to_str().unwrap().ends_with("exec \"$@\""));
         assert_eq!(profile_argv[3].to_str().unwrap(), "--");
 
         let single_shell = build_sh_argv(&["agreety --cmd /bin/sh".into()], false).expect("shell");
         assert_eq!(
-            single_shell.iter().map(|s| s.to_str().unwrap()).collect::<Vec<_>>(),
+            single_shell
+                .iter()
+                .map(|s| s.to_str().unwrap())
+                .collect::<Vec<_>>(),
             vec!["/bin/sh", "-c", "exec agreety --cmd /bin/sh"]
         );
 
@@ -938,7 +957,10 @@ mod tests {
             .expect("spaced file");
         assert_eq!(single_file[2].to_str().unwrap(), "exec \"$@\"");
         assert_eq!(single_file[3].to_str().unwrap(), "--");
-        assert_eq!(single_file[4].to_str().unwrap(), spaced_bin.to_str().unwrap());
+        assert_eq!(
+            single_file[4].to_str().unwrap(),
+            spaced_bin.to_str().unwrap()
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(build_sh_argv(&[], false).is_err());

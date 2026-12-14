@@ -350,7 +350,11 @@ impl Context {
         }
     }
 
-    async fn retire_existing_greeter(&self, mut old_greeter: RetiringGreeter, grace_period: Duration) {
+    async fn retire_existing_greeter(
+        &self,
+        mut old_greeter: RetiringGreeter,
+        grace_period: Duration,
+    ) {
         if let Some(handle) = old_greeter.retire_task.take() {
             handle.abort();
         }
@@ -577,7 +581,11 @@ impl Context {
     }
 
     /// Schedule the session under configuration with the provided arguments.
-    pub async fn start(self: &Rc<Context>, cmd: Vec<String>, env: Vec<String>) -> Result<(), Error> {
+    pub async fn start(
+        self: &Rc<Context>,
+        cmd: Vec<String>,
+        env: Vec<String>,
+    ) -> Result<(), Error> {
         let mut session = {
             let mut inner = self.inner.write().await;
             if inner.handover_in_progress {
@@ -1126,9 +1134,8 @@ mod tests {
 
                 // Signal Frame-1 readiness by writing a byte.
                 let byte = b"1";
-                let n = unsafe {
-                    libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), byte.len())
-                };
+                let n =
+                    unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
                 assert_eq!(n, 1);
 
                 // Must retire immediately (well before the 10s fallback).
@@ -1497,7 +1504,10 @@ mod tests {
                 read_fd,
             )
             .await;
-        assert!(res.is_err(), "handover must abort when user session exited early");
+        assert!(
+            res.is_err(),
+            "handover must abort when user session exited early"
+        );
 
         {
             let inner = ctx.inner.read().await;

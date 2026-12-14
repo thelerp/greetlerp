@@ -244,7 +244,7 @@ pub async fn main(config: Config) -> Result<(), Error> {
 
     let u = nix::unistd::User::from_name(&config.file.default_session.user)?.ok_or(format!(
         "configured default session user '{}' not found",
-        &config.file.default_session.user
+        config.file.default_session.user
     ))?;
 
     let (listener_path, listener) = Listener::create(u.uid, u.gid)?;

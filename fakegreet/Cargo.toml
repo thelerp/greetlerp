@@ -10,4 +10,4 @@ repository = "https://github.com/thelerp/greetlerp"
 serde = { version = "1.0", features = ["derive"] }
 greetd_ipc = { path = "../greetd_ipc", features = ["tokio-codec"] }
 tokio = { version = "1.5", features = ["process", "macros", "time", "net", "rt"] }
-thiserror = "1.0"
+thiserror = "2.0"

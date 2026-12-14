@@ -147,7 +147,9 @@ fn create_readiness_pipe() -> Result<(OwnedFd, OwnedFd), Error> {
 /// Wait asynchronously until the user compositor writes a Frame-1 readiness
 /// byte or closes its write end of the readiness pipe.
 async fn wait_for_ready_pipe(read_fd: OwnedFd) {
-    let async_fd = match AsyncFd::with_interest(read_fd, Interest::READABLE) {
+    // SAFETY: `read_fd` is an exclusively owned, non-blocking pipe file descriptor
+    // owned by `AsyncFd` for its entire lifetime.
+    let async_fd = match unsafe { AsyncFd::register_with_interest(read_fd, Interest::READABLE) } {
         Ok(fd) => fd,
         Err(e) => {
             eprintln!("greetd: unable to monitor seamless readiness pipe: {e}");

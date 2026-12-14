@@ -49,13 +49,15 @@ This section contains terminal configuration.
 
 *seamless* = true|false
 	Enable two-VT *KD_GRAPHICS* seamless handover between graphical greeters
-	and graphical user sessions (Wayland/X11).
+	and Wayland user sessions that explicitly opt in via
+	*GREETD_SEAMLESS_HANDOVER=1*.
 
-	When enabled, the greeter receives *GREETD_SEAMLESS_HANDOVER=1* in its
-	environment, the user session allocates a separate VT in graphics mode,
-	VT activation is deferred until *pam_open_session*(3) completes, and the
-	greeter is retired after logind pauses its VT so scanout is preserved
-	across the transition.
+	When enabled and opted into by a Wayland session, the user session allocates
+	a separate VT in graphics mode, VT activation is deferred until
+	*pam_open_session*(3) completes, readiness is coordinated via
+	*GREETD_SEAMLESS_READY_FD*, and the greeter is retired after logind pauses
+	its VT so scanout is preserved across the transition. Non-Wayland (X11/TTY)
+	or non-opt-in sessions fall back to normal *KD_MODE_TEXT* switching.
 
 	Default is false.
 

@@ -4,11 +4,11 @@ A [greetd](https://git.sr.ht/~kennylevinsen/greetd) fork built for the [Lerp](ht
 
 It tracks upstream greetd releases and carries Lerp's seamless Wayland handover patches:
 
-- Two-VT `KD_GRAPHICS` seamless handover (`[terminal] seamless = true`) keeping the greeter VT alive until the user session's compositor takes over scanout, avoiding console flash and CRTC teardown
+- Two-VT `KD_GRAPHICS` seamless handover (`[terminal] seamless = true`) for Wayland sessions that explicitly opt in via `GREETD_SEAMLESS_HANDOVER=1`, keeping the greeter VT alive until the user session's compositor takes over scanout
 - Deferred `VT_ACTIVATE` until after `pam_open_session()` completes so PAM and keyring unlock never stall the active greeter framebuffer
-- Automatic `GREETD_SEAMLESS_HANDOVER=1` environment signaling to graphical greeters (and clean fallback to `KD_MODE_TEXT` for non-graphical sessions)
-- Graceful greeter retirement with `retiring_greeter` tracking and fallback VT reactivation on session start failure
-- `O_CLOEXEC` on opened VT file descriptors
+- Readiness handoff pipe (`GREETD_SEAMLESS_READY_FD`) and clean fallback to `KD_MODE_TEXT` for non-Wayland or non-opt-in sessions
+- Graceful greeter retirement with `retiring_greeter` tracking, wedged `VT_AUTO` + `KD_GRAPHICS` recovery, and fallback VT reactivation on session start failure
+- `O_CLOEXEC` and `MSG_CMSG_CLOEXEC` FD hygiene
 
 ## Configuration
 
@@ -16,34 +16,35 @@ Enable seamless graphics handover in `/etc/greetd/config.toml`:
 
 ```toml
 [terminal]
-vt = next
+vt = "next"
 seamless = true
 
 [default_session]
-command = "/usr/local/bin/lerp-greeter-session"
+command = "/usr/libexec/lerp/greeter-session"
 user = "greeter"
 ```
 
 | Key / Variable | Effect |
 | --- | --- |
-| `[terminal] seamless = true` | Use 2-VT `KD_GRAPHICS` handover for Wayland/X11 sessions (default `false`) |
-| `GREETD_SEAMLESS_HANDOVER=1` | Exported to the greeter when `seamless = true` so the greeter can dissolve cleanly into the wallpaper |
+| `[terminal] seamless = true` | Enable two-VT `KD_GRAPHICS` handover for Wayland sessions that opt in via `GREETD_SEAMLESS_HANDOVER=1` (default `false`; X11 and TTY sessions use normal `KD_MODE_TEXT` switching) |
+| `GREETD_SEAMLESS_HANDOVER=1` | Set by the Wayland session/greeter request to opt into seamless 2-VT graphics handover when `seamless = true` |
+| `GREETD_SEAMLESS_READY_FD` | File descriptor passed by `greetd` to the session worker to coordinate compositor readiness before retiring the greeter VT |
 
-## Build & Install
+## Build & Test
 
 `greetlerp` builds drop-in compatible `greetd` and `agreety` binaries:
 
 ```sh
-cargo test
-cargo build --release --bin greetd
-sudo install -m 755 target/release/greetd /usr/local/bin/greetd
+cargo test --locked
+cargo build --release --locked --bin greetd
+sudo install -m 755 target/release/greetd /usr/bin/greetd
 ```
 
 For a full manual setup from scratch:
 
 ```sh
-cargo build --release
-sudo install -m 755 target/release/{greetd,agreety} /usr/local/bin/
+cargo build --release --locked
+sudo install -m 755 target/release/{greetd,agreety} /usr/bin/
 sudo install -m 644 greetd.service /etc/systemd/system/greetd.service
 sudo install -d -m 755 /etc/greetd
 sudo install -m 644 config.toml /etc/greetd/config.toml
@@ -51,15 +52,12 @@ sudo useradd -M -G video greeter
 sudo systemctl enable --now greetd
 ```
 
-## Related repos
+## Related Repositories
 
-- [`lerp`](https://github.com/thelerp/lerp): Hyprland Lua config, themes, CLI helpers, installer, docs
-- [`core`](https://github.com/thelerp/core): `LerpCore` QML services and C++ `SettingsCore` modules
-- [`mac`](https://github.com/thelerp/mac): Quickshell desktop shell, Settings app, `LerpLock`, `LerpGreeter`
-- [`greeter`](https://github.com/thelerp/greeter): Wayland greeter backend for `greetlerp` / `greetd`
-- [`hyprlerp`](https://github.com/thelerp/hyprlerp): Hyprland fork with Liquid Glass and seamless handover patches
-- [`quicklerp`](https://github.com/thelerp/quicklerp): Quickshell fork with Shared RHI and memory trimming patches
-- [`hyprdecor`](https://github.com/thelerp/hyprdecor): C++ window decoration plugin
+- [`thelerp/lerp`](https://github.com/thelerp/lerp): Desktop engine (`Lerp.*` QML SDK, `SettingsCore`, `SysHelper`, greeter backend, `lerp-portal`, `lerp-up`, packaging, docs)
+- [`thelerp/mac`](https://github.com/thelerp/mac): macOS-inspired Look implementing `look.toml`
+- [`thelerp/hyprlerp`](https://github.com/thelerp/hyprlerp): Hyprland fork with in-tree titlebars, Liquid Glass, and seamless handover patches
+- [`thelerp/quicklerp`](https://github.com/thelerp/quicklerp): Quickshell fork with Shared RHI and memory trimming patches
 
 ## License
 

@@ -3,18 +3,18 @@ Description=Greeter daemon (greetlerp)
 After=systemd-user-sessions.service plymouth-quit-wait.service
 After=getty@tty1.service kmsconvt@tty1.service
 Conflicts=getty@tty1.service kmsconvt@tty1.service
+StartLimitBurst=5
+StartLimitIntervalSec=30
 
 [Service]
 Type=simple
-ExecStart=greetd
+ExecStart=/usr/bin/greetd
 IgnoreSIGPIPE=no
 SendSIGHUP=yes
 TimeoutStopSec=30s
 KeyringMode=shared
 Restart=always
 RestartSec=1
-StartLimitBurst=5
-StartLimitInterval=30
 
 [Install]
 Alias=display-manager.service

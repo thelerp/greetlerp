@@ -4,8 +4,7 @@ version = "0.10.3"
 authors = ["Kenny Levinsen"]
 edition = "2018"
 license = "GPL-3.0-only"
-homepage = "https://kl.wtf/projects/greetd"
-repository = "https://git.sr.ht/~kennylevinsen/greetd/"
+repository = "https://github.com/thelerp/greetlerp"
 description = "An implementation of the greetd IPC protocol"
 keywords = ["greetd"]
 

@@ -4,8 +4,7 @@ version = "0.10.3"
 authors = ["Kenny Levinsen"]
 edition = "2018"
 license = "GPL-3.0-only"
-homepage = "https://kl.wtf/projects/greetd"
-repository = "https://git.sr.ht/~kennylevinsen/greetd/"
+repository = "https://github.com/thelerp/greetlerp"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

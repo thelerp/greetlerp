@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use tokio::{io::Interest, net::UnixDatagram as TokioUnixDatagram, time::sleep};
 
 use super::worker::{
-    create_worker_socketpair, send_msg_with_fd, AuthMessageType, ParentToSessionChild,
+    create_worker_socketpair, send_msg_with_fds, AuthMessageType, ParentToSessionChild,
     SessionChildToParent, SessionClass, TerminalMode,
 };
 use crate::{error::Error, scrambler::Scrambler};
@@ -293,30 +293,41 @@ impl Session {
     /// Start the session using the terminal configured during initiate.
     ///
     pub async fn start(&mut self) -> Result<SessionChild, Error> {
-        self.start_with(None, None).await
+        self.start_with(None, None, None).await
     }
 
     ///
     /// Start the session, optionally overriding its target terminal and passing
-    /// an inheritable Frame-1 readiness pipe FD via `SCM_RIGHTS`.
+    /// inheritable Frame-1 readiness and seamless logout FDs via `SCM_RIGHTS`.
     ///
     pub async fn start_with(
         &mut self,
         tty: Option<TerminalMode>,
         ready_fd: Option<OwnedFd>,
+        logout_fd: Option<OwnedFd>,
     ) -> Result<SessionChild, Error> {
-        let msg = ParentToSessionChild::Start { tty };
-        if let Some(fd) = ready_fd {
+        let msg = ParentToSessionChild::Start {
+            tty,
+            has_ready_fd: ready_fd.is_some(),
+            has_logout_fd: logout_fd.is_some(),
+        };
+        let mut raw_fds = Vec::with_capacity(2);
+        if let Some(ref fd) = ready_fd {
+            raw_fds.push(fd.as_raw_fd());
+        }
+        if let Some(ref fd) = logout_fd {
+            raw_fds.push(fd.as_raw_fd());
+        }
+        if !raw_fds.is_empty() {
             let out = serde_json::to_vec(&msg)
                 .map_err(|e| format!("unable to serialize message: {e}"))?;
-            let raw_fd = fd.as_raw_fd();
             loop {
                 self.sock
                     .writable()
                     .await
                     .map_err(|e| format!("unable to wait for session socket: {e}"))?;
                 match self.sock.try_io(Interest::WRITABLE, || {
-                    send_msg_with_fd(self.sock.as_raw_fd(), &out, raw_fd)
+                    send_msg_with_fds(self.sock.as_raw_fd(), &out, &raw_fds)
                 }) {
                     Ok(_) => break,
                     Err(ref e)
@@ -328,9 +339,10 @@ impl Session {
                     Err(e) => return Err(format!("unable to send start message: {e}").into()),
                 }
             }
-            // Close the write end in greetd parent immediately after handing it
-            // off to the session worker.
-            drop(fd);
+            // Close the child ends in greetd parent immediately after handing
+            // them off to the session worker.
+            drop(ready_fd);
+            drop(logout_fd);
         } else {
             msg.send(&mut self.sock).await?;
         }
@@ -382,9 +394,10 @@ mod tests {
             drop(child);
         });
 
-        let res = tokio::time::timeout(Duration::from_secs(2), session.start_with(None, None))
-            .await
-            .expect("start_with must not hang when worker closes socket");
+        let res =
+            tokio::time::timeout(Duration::from_secs(2), session.start_with(None, None, None))
+                .await
+                .expect("start_with must not hang when worker closes socket");
         assert!(res.is_err(), "start_with must fail when worker exits");
         handle.join().expect("join");
     }
@@ -397,8 +410,11 @@ mod tests {
 
         // Worker holds its end open without responding (e.g. wedged in VT_WAITACTIVE):
         // start_with must yield to Tokio so the handover timeout actually fires.
-        let timed_out =
-            tokio::time::timeout(Duration::from_millis(100), session.start_with(None, None)).await;
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(100),
+            session.start_with(None, None, None),
+        )
+        .await;
         assert!(
             timed_out.is_err(),
             "start_with must yield asynchronously instead of blocking Tokio runtime"

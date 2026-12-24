@@ -10,6 +10,7 @@ pub const VT_SETMODE: u16 = 0x5602;
 pub const VT_GETSTATE: u16 = 0x5603;
 pub const VT_ACTIVATE: u16 = 0x5606;
 pub const VT_WAITACTIVE: u16 = 0x5607;
+pub const VT_DISALLOCATE: u16 = 0x5608;
 pub const VT_SETACTIVATE: u16 = 0x560F;
 pub const VT_AUTO: u8 = 0;
 #[cfg(test)]
@@ -19,6 +20,7 @@ ioctl_write_int_bad!(kd_setmode, KDSETMODE);
 ioctl_read_bad!(kd_getmode, KDGETMODE, libc::c_int);
 ioctl_write_int_bad!(vt_activate, VT_ACTIVATE);
 ioctl_write_int_bad!(vt_waitactive, VT_WAITACTIVE);
+ioctl_write_int_bad!(vt_disallocate, VT_DISALLOCATE);
 ioctl_read_bad!(vt_getmode, VT_GETMODE, vt_mode);
 ioctl_write_ptr_bad!(vt_setmode, VT_SETMODE, vt_mode);
 ioctl_write_ptr_bad!(vt_setactivate, VT_SETACTIVATE, vt_setactivate);

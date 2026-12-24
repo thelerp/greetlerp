@@ -264,6 +264,18 @@ impl Terminal {
         }
     }
 
+    /// Best-effort deallocation of an unused, inactive VT on Linux so
+    /// `VT_OPENQRY` can reuse it on subsequent seamless handovers without
+    /// climbing VT numbers across login/logout cycles.
+    pub fn vt_disallocate(&self, target_vt: usize) -> Result<(), Error> {
+        if cfg!(target_os = "linux") && target_vt > 1 {
+            if let Err(v) = unsafe { ioctl::vt_disallocate(self.fd, target_vt as i32) } {
+                return Err(format!("terminal: unable to disallocate vt {target_vt}: {v}").into());
+            }
+        }
+        Ok(())
+    }
+
     /// Hook up stdin, stdout and stderr of the current process ot this
     /// terminal.
     pub fn term_connect_pipes(&self) -> Result<(), Error> {

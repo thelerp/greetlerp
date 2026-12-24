@@ -34,33 +34,67 @@ use greetd_ipc::AuthMessageType;
 
 const SEAMLESS_READY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDOVER_START_TIMEOUT: Duration = Duration::from_secs(30);
+const RETIRE_ACK_GRACE: Duration = Duration::from_secs(2);
 const RETIRE_TERM_INTERVAL: Duration = Duration::from_secs(1);
 const RETIRE_KILL_AFTER: Duration = Duration::from_secs(5);
 const RETIRE_QUICK_LOGOUT_GRACE: Duration = Duration::from_secs(2);
+const SEAMLESS_LOGOUT_REQUEST_BYTE: u8 = b'L';
+const SEAMLESS_LOGOUT_ACK_BYTE: u8 = b'G';
+
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn detach(mut self) {
+        let _ = self.0.take();
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 struct SessionChildSet {
     child: SessionChild,
     time: Instant,
     is_greeter: bool,
-    user_vt_path: Option<String>,
+    vt: Option<usize>,
+    vt_path: Option<String>,
+    logout_watch: Option<AbortOnDrop>,
 }
 
 impl SessionChildSet {
-    fn greeter(child: SessionChild) -> Self {
+    fn greeter(child: SessionChild, vt: Option<usize>, vt_path: Option<String>) -> Self {
         Self {
             child,
             time: Instant::now(),
             is_greeter: true,
-            user_vt_path: None,
+            vt,
+            vt_path,
+            logout_watch: None,
         }
     }
 
-    fn user(child: SessionChild, user_vt_path: Option<String>) -> Self {
+    fn user(
+        child: SessionChild,
+        vt: Option<usize>,
+        vt_path: Option<String>,
+        logout_watch: Option<JoinHandle<()>>,
+    ) -> Self {
         Self {
             child,
             time: Instant::now(),
             is_greeter: false,
-            user_vt_path,
+            vt,
+            vt_path,
+            logout_watch: logout_watch.map(AbortOnDrop::new),
         }
     }
 }
@@ -80,12 +114,15 @@ fn restore_vt_text_mode(path: Option<&str>) {
     }
 }
 
-struct RetiringGreeter {
+struct RetiringSession {
     child: SessionChild,
+    is_greeter: bool,
+    vt: Option<usize>,
+    vt_path: Option<String>,
     retire_task: Option<JoinHandle<()>>,
 }
 
-impl Drop for RetiringGreeter {
+impl Drop for RetiringSession {
     fn drop(&mut self) {
         if let Some(handle) = self.retire_task.take() {
             handle.abort();
@@ -98,15 +135,51 @@ struct SessionSet {
     time: Instant,
 }
 
+struct HandoverGuard<'a> {
+    ctx: &'a Context,
+    disarmed: bool,
+}
+
+impl<'a> HandoverGuard<'a> {
+    fn new(ctx: &'a Context) -> Self {
+        Self {
+            ctx,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HandoverGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            if let Ok(mut inner) = self.ctx.inner.try_write() {
+                inner.finish_handover();
+            }
+        }
+    }
+}
+
+fn vt_info(mode: &TerminalMode) -> (Option<usize>, Option<String>) {
+    match mode {
+        TerminalMode::Terminal { vt, path, .. } => (Some(*vt), Some(path.clone())),
+        TerminalMode::Stdin => (None, None),
+    }
+}
+
 struct ContextInner {
     current: Option<SessionChildSet>,
-    retiring_greeter: Option<RetiringGreeter>,
+    retiring_session: Option<RetiringSession>,
     scheduled: Option<SessionSet>,
     configuring: Option<SessionSet>,
     handover_in_progress: bool,
     handover_pid: Option<Pid>,
     handover_exited: bool,
     handover_vt_path: Option<String>,
+    terminating: bool,
 }
 
 impl ContextInner {
@@ -142,6 +215,100 @@ fn create_readiness_pipe() -> Result<(OwnedFd, OwnedFd), Error> {
     )?;
 
     Ok((read_fd, write_fd))
+}
+
+/// Create a `CLOEXEC` `SOCK_SEQPACKET` socketpair for reverse seamless logout
+/// handover. The parent end is non-blocking for `AsyncFd`; the child end is
+/// sent via `SCM_RIGHTS` to the user session worker and cleared of `FD_CLOEXEC`
+/// only in the user session child.
+fn create_logout_socketpair() -> Result<(OwnedFd, OwnedFd), Error> {
+    let mut fds = [0 as RawFd; 2];
+    let res = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if res != 0 {
+        return Err(format!(
+            "unable to create seamless logout socketpair: {}",
+            std::io::Error::last_os_error()
+        )
+        .into());
+    }
+    let parent_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let child_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    let flags = OFlag::from_bits_retain(fcntl(parent_fd.as_raw_fd(), FcntlArg::F_GETFL)?);
+    fcntl(
+        parent_fd.as_raw_fd(),
+        FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
+    )?;
+
+    Ok((parent_fd, child_fd))
+}
+
+/// Wait asynchronously until the user compositor requests a seamless logout
+/// (`'L'` datagram) on its logout handover socket. Returns `None` on EOF
+/// (normal exit, crash, or non-participating compositor) or error.
+async fn wait_for_logout_request(parent_fd: OwnedFd) -> Option<OwnedFd> {
+    // SAFETY: `parent_fd` is an exclusively owned, non-blocking socketpair fd
+    // owned by `AsyncFd` for the duration of the wait.
+    let async_fd = match unsafe { AsyncFd::register_with_interest(parent_fd, Interest::READABLE) } {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("greetd: unable to monitor seamless logout socket: {e}");
+            return None;
+        }
+    };
+    let mut buf = [0u8; 64];
+    loop {
+        let mut guard = match async_fd.readable().await {
+            Ok(g) => g,
+            Err(_) => return None,
+        };
+        match guard.try_io(|inner| {
+            let n = unsafe {
+                libc::recv(
+                    inner.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(0)) => return None,
+            Ok(Ok(n)) if n > 0 && buf[0] == SEAMLESS_LOGOUT_REQUEST_BYTE => {
+                return Some(async_fd.into_inner());
+            }
+            Ok(Ok(_)) => return None,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Err(_)) => return None,
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+/// Notify the paused user compositor that the greeter has taken over scanout
+/// (or that handover aborted) so it may exit cleanly, then close the socket.
+fn send_logout_ack(sock: OwnedFd) {
+    let ack = [SEAMLESS_LOGOUT_ACK_BYTE];
+    let _ = unsafe {
+        libc::send(
+            sock.as_raw_fd(),
+            ack.as_ptr().cast::<libc::c_void>(),
+            ack.len(),
+            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        )
+    };
+    drop(sock);
 }
 
 /// Wait asynchronously until the user compositor writes a Frame-1 readiness
@@ -215,13 +382,14 @@ impl Context {
         Context {
             inner: RwLock::new(ContextInner {
                 current: None,
-                retiring_greeter: None,
+                retiring_session: None,
                 scheduled: None,
                 configuring: None,
                 handover_in_progress: false,
                 handover_pid: None,
                 handover_exited: false,
                 handover_vt_path: None,
+                terminating: false,
             }),
             handover_notify: Notify::new(),
             greeter_bin,
@@ -240,12 +408,39 @@ impl Context {
         self.seamless && matches!(self.term_mode, TerminalMode::Terminal { .. })
     }
 
-    fn allocate_user_tty(&self) -> (TerminalMode, bool) {
+    fn configured_vt(&self) -> Option<(usize, String)> {
+        match &self.term_mode {
+            TerminalMode::Terminal { vt, path, .. } => Some((*vt, path.clone())),
+            TerminalMode::Stdin => None,
+        }
+    }
+
+    fn allocate_handover_tty(
+        &self,
+        exclude_vt: Option<usize>,
+        prefer_configured: bool,
+    ) -> (TerminalMode, bool) {
         if !self.seamless_vt_enabled() {
             return (self.term_mode.clone(), false);
         }
+        if prefer_configured {
+            if let Some((vt, path)) = self.configured_vt() {
+                if Some(vt) != exclude_vt {
+                    return (
+                        TerminalMode::Terminal {
+                            path,
+                            vt,
+                            switch: true,
+                            graphics: true,
+                        },
+                        true,
+                    );
+                }
+            }
+        }
         match &self.term_mode {
-            TerminalMode::Terminal { vt: greeter_vt, .. } => {
+            TerminalMode::Terminal { vt: default_vt, .. } => {
+                let avoid_vt = exclude_vt.unwrap_or(*default_vt);
                 let sys_term = match Terminal::open("/dev/tty0") {
                     Ok(term) => term,
                     Err(e) => {
@@ -265,11 +460,11 @@ impl Context {
                     }
                 };
                 // Only use 2-VT seamless handover if the kernel gave us a valid,
-                // genuinely free VT distinct from the greeter VT. Never guess a VT
-                // number that might belong to another active session.
-                if next_vt == 0 || next_vt > 63 || next_vt == *greeter_vt {
+                // genuinely free VT distinct from the active session VT. Never
+                // guess a VT number that might belong to another active session.
+                if next_vt == 0 || next_vt > 63 || next_vt == avoid_vt {
                     eprintln!(
-                        "greetd: seamless VT allocation returned unusable VT {next_vt} (greeter on VT {greeter_vt}); falling back to single-VT handover"
+                        "greetd: seamless VT allocation returned unusable VT {next_vt} (active VT {avoid_vt}); falling back to single-VT handover"
                     );
                     return (self.term_mode.clone(), false);
                 }
@@ -287,11 +482,33 @@ impl Context {
         }
     }
 
-    fn spawn_retire_greeter_task(
+    fn allocate_user_tty(&self, current_greeter_vt: Option<usize>) -> (TerminalMode, bool) {
+        let prefer_configured = current_greeter_vt.is_some()
+            && current_greeter_vt != self.configured_vt().map(|(v, _)| v);
+        self.allocate_handover_tty(current_greeter_vt, prefer_configured)
+    }
+
+    fn cleanup_retired_vt(&self, is_greeter: bool, vt: Option<usize>, vt_path: Option<&str>) {
+        if !is_greeter {
+            restore_vt_text_mode(vt_path);
+        }
+        if let Some(v) = vt {
+            if Some(v) != self.configured_vt().map(|(cv, _)| cv) {
+                if let Ok(sys_term) = Terminal::open("/dev/tty0") {
+                    let _ = sys_term.vt_disallocate(v);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_retire_session_task(
         self: &Rc<Context>,
-        greeter_pid: Pid,
+        session_pid: Pid,
         ready_read_fd: Option<OwnedFd>,
+        logout_ack_sock: Option<OwnedFd>,
         fallback_timeout: Duration,
+        ack_grace: Duration,
         term_interval: Duration,
         kill_after: Duration,
     ) -> JoinHandle<()> {
@@ -309,16 +526,35 @@ impl Context {
                 }
             }
 
+            if let Some(ack_sock) = logout_ack_sock {
+                send_logout_ack(ack_sock);
+                let ack_started = Instant::now();
+                while ack_started.elapsed() < ack_grace {
+                    let alive = {
+                        let inner = ctx.inner.read().await;
+                        matches!(&inner.retiring_session, Some(s) if s.child.owns_pid(session_pid))
+                    };
+                    if !alive {
+                        return;
+                    }
+                    sleep(
+                        Duration::from_millis(25)
+                            .min(ack_grace.saturating_sub(ack_started.elapsed())),
+                    )
+                    .await;
+                }
+            }
+
             let retire_started = Instant::now();
             loop {
                 let alive = {
                     let inner = ctx.inner.read().await;
-                    match &inner.retiring_greeter {
-                        Some(g) if g.child.owns_pid(greeter_pid) => {
+                    match &inner.retiring_session {
+                        Some(s) if s.child.owns_pid(session_pid) => {
                             if retire_started.elapsed() >= kill_after {
-                                g.child.kill();
+                                s.child.kill();
                             } else {
-                                g.child.term();
+                                s.child.term();
                             }
                             true
                         }
@@ -333,7 +569,26 @@ impl Context {
         })
     }
 
-    fn reactivate_greeter_vt(&self) {
+    fn spawn_logout_watcher_task(
+        self: &Rc<Context>,
+        user_pid: Pid,
+        logout_parent_fd: OwnedFd,
+    ) -> JoinHandle<()> {
+        let ctx = Rc::clone(self);
+        tokio::task::spawn_local(async move {
+            if let Some(logout_sock) = wait_for_logout_request(logout_parent_fd).await {
+                ctx.handle_seamless_logout(user_pid, logout_sock).await;
+            }
+        })
+    }
+
+    fn reactivate_vt(&self, vt: Option<usize>, vt_path: Option<&str>) {
+        if let (Some(v), Some(p)) = (vt, vt_path) {
+            if let Ok(term) = Terminal::open(p) {
+                let _ = term.vt_setactivate(v);
+                return;
+            }
+        }
         if let TerminalMode::Terminal { path, vt, .. } = &self.term_mode {
             if let Ok(term) = Terminal::open(path) {
                 let _ = term.vt_setactivate(*vt);
@@ -352,15 +607,20 @@ impl Context {
         }
     }
 
-    async fn retire_existing_greeter(
+    async fn retire_existing_session(
         &self,
-        mut old_greeter: RetiringGreeter,
+        mut old_session: RetiringSession,
         grace_period: Duration,
     ) {
-        if let Some(handle) = old_greeter.retire_task.take() {
+        if let Some(handle) = old_session.retire_task.take() {
             handle.abort();
         }
-        old_greeter.child.terminate_gracefully(grace_period).await;
+        old_session.child.terminate_gracefully(grace_period).await;
+        self.cleanup_retired_vt(
+            old_session.is_greeter,
+            old_session.vt,
+            old_session.vt_path.as_deref(),
+        );
     }
 
     /// Directly start an unauthenticated session, bypassing the normal
@@ -372,6 +632,7 @@ impl Context {
         user: &str,
         service: &str,
         cmd: Vec<String>,
+        logout_fd: Option<OwnedFd>,
     ) -> Result<SessionChild, Error> {
         let env = self.unauthenticated_session_env(&class);
         let term_mode = match (&class, &self.term_mode) {
@@ -412,7 +673,7 @@ impl Context {
         }
 
         scheduled_session.send_args(cmd, env).await?;
-        scheduled_session.start().await
+        scheduled_session.start_with(None, None, logout_fd).await
     }
 
     /// Directly start a greeter session, bypassing the normal scheduling. This
@@ -424,6 +685,7 @@ impl Context {
             &self.greeter_user,
             &self.greeter_service,
             vec![self.greeter_bin.to_string()],
+            None,
         )
         .await
     }
@@ -437,8 +699,13 @@ impl Context {
             }
         }
 
+        let (vt, vt_path) = vt_info(&self.term_mode);
         let mut inner = self.inner.write().await;
-        inner.current = Some(SessionChildSet::greeter(self.start_greeter().await?));
+        inner.current = Some(SessionChildSet::greeter(
+            self.start_greeter().await?,
+            vt,
+            vt_path,
+        ));
         Ok(())
     }
 
@@ -456,7 +723,7 @@ impl Context {
 
     /// Directly start an initial session, bypassing the normal scheduling.
     pub async fn start_user_session(
-        &self,
+        self: &Rc<Context>,
         user: &str,
         service: &str,
         cmd: Vec<String>,
@@ -468,11 +735,25 @@ impl Context {
             }
         }
 
+        let (logout_parent, logout_child) = if self.seamless_vt_enabled() {
+            match create_logout_socketpair() {
+                Ok((p, c)) => (Some(p), Some(c)),
+                Err(e) => {
+                    eprintln!("greetd: seamless logout socket unavailable: {e}");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let (vt, vt_path) = vt_info(&self.term_mode);
         let mut inner = self.inner.write().await;
         let child = self
-            .start_unauthenticated_session(SessionClass::User, user, service, cmd)
+            .start_unauthenticated_session(SessionClass::User, user, service, cmd, logout_child)
             .await?;
-        inner.current = Some(SessionChildSet::user(child, None));
+        let logout_watch = logout_parent.map(|fd| self.spawn_logout_watcher_task(child.task, fd));
+        inner.current = Some(SessionChildSet::user(child, vt, vt_path, logout_watch));
         Ok(())
     }
 
@@ -608,71 +889,78 @@ impl Context {
                     // Send our arguments to the session.
                     s.session.send_args(cmd, env).await?;
 
+                    // Retire any leftover session (e.g. a user session still
+                    // finishing PAM teardown from a quick logout) before
+                    // allocating the new user VT.
+                    let (old_retiring, current_greeter_vt, current_greeter_vt_path) = {
+                        let mut inner = self.inner.write().await;
+                        let retiring = want_seamless
+                            .then(|| inner.retiring_session.take())
+                            .flatten();
+                        let (vt, vt_path) = inner
+                            .current
+                            .as_ref()
+                            .map(|c| (c.vt, c.vt_path.clone()))
+                            .unwrap_or((None, None));
+                        (retiring, vt, vt_path)
+                    };
+                    if let Some(old_retiring) = old_retiring {
+                        self.retire_existing_session(old_retiring, RETIRE_QUICK_LOGOUT_GRACE)
+                            .await;
+                    }
+
                     // Allocate the user VT here (just before launching) rather
                     // than during CreateSession to close the VT_OPENQRY TOCTOU
                     // window while PAM is prompting for credentials. Falls back
                     // cleanly to single-VT handover if no free VT is available.
                     let (user_tty, do_seamless) = if want_seamless {
-                        self.allocate_user_tty()
+                        self.allocate_user_tty(current_greeter_vt)
                     } else {
                         (self.term_mode.clone(), false)
                     };
 
                     if do_seamless {
-                        // Seamless 2-VT KD_GRAPHICS handover: start the user session on its
-                        // dedicated VT while the greeter stays alive on the greeter VT. Once
-                        // VT_ACTIVATE switches VTs, logind pauses the greeter (so its compositor
-                        // won't disable the CRTC on exit). We pass a Frame-1 readiness pipe to
-                        // the user session and retire the greeter immediately upon readiness or
-                        // after the fallback timeout.
-                        let user_vt_path = match &user_tty {
-                            TerminalMode::Terminal { path, .. } => Some(path.clone()),
-                            TerminalMode::Stdin => None,
-                        };
+                        // Start the user session on a free VT while the greeter stays paused on
+                        // its VT in KD_GRAPHICS, then retire the greeter once Frame 1 lands.
+                        let (user_vt, user_vt_path) = vt_info(&user_tty);
                         let (ready_read_fd, ready_write_fd) = create_readiness_pipe()?;
+                        let (logout_parent_fd, logout_child_fd) = create_logout_socketpair()?;
                         let handover_pid = s.session.pid();
                         {
                             let mut inner = self.inner.write().await;
+                            if inner.terminating {
+                                return Err("greetd is terminating".into());
+                            }
                             inner.handover_in_progress = true;
                             inner.handover_pid = Some(handover_pid);
                             inner.handover_exited = false;
                             inner.handover_vt_path = user_vt_path.clone();
                         }
-                        struct HandoverGuard<'a>(&'a Context, bool);
-                        impl Drop for HandoverGuard<'_> {
-                            fn drop(&mut self) {
-                                if !self.1 {
-                                    if let Ok(mut inner) = self.0.inner.try_write() {
-                                        inner.finish_handover();
-                                    }
-                                }
-                            }
-                        }
-                        let mut handover_guard = HandoverGuard(self, false);
+                        let handover_guard = HandoverGuard::new(self);
 
                         let user_child = match self
                             .await_handover_start(
                                 &mut s.session,
                                 user_tty,
-                                ready_write_fd,
+                                Some(ready_write_fd),
+                                Some(logout_child_fd),
                                 HANDOVER_START_TIMEOUT,
                             )
                             .await
                         {
                             Ok(child) => {
-                                handover_guard.1 = true;
-                                drop(handover_guard);
+                                handover_guard.disarm();
                                 child
                             }
                             Err((e, timed_out)) => {
                                 drop(ready_read_fd);
+                                drop(logout_parent_fd);
                                 let (greeter_gone, already_exited) = {
                                     let mut inner = self.inner.write().await;
                                     let exited = inner.finish_handover();
                                     (inner.current.is_none(), exited)
                                 };
-                                handover_guard.1 = true;
-                                drop(handover_guard);
+                                handover_guard.disarm();
                                 if !already_exited {
                                     let _ = s.session.cancel().await;
                                     if timed_out {
@@ -683,8 +971,11 @@ impl Context {
                                     }
                                 }
                                 self.recover_aborted_handover(
+                                    user_vt,
                                     user_vt_path.as_deref(),
                                     greeter_gone,
+                                    current_greeter_vt,
+                                    current_greeter_vt_path.as_deref(),
                                 )
                                 .await;
                                 let msg = if greeter_gone {
@@ -697,7 +988,13 @@ impl Context {
                         };
 
                         return self
-                            .complete_seamless_handover(user_child, user_vt_path, ready_read_fd)
+                            .complete_seamless_handover(
+                                user_child,
+                                user_vt,
+                                user_vt_path,
+                                ready_read_fd,
+                                Some(logout_parent_fd),
+                            )
                             .await;
                     }
 
@@ -724,7 +1021,7 @@ impl Context {
     }
 
     /// Notify the Context of an alarm (used exclusively by non-seamless
-    /// `scheduled` sessions; `retiring_greeter` runs on its own Tokio task so
+    /// `scheduled` sessions; `retiring_session` runs on its own Tokio task so
     /// the two timers never clobber each other).
     pub async fn alarm(&self) -> Result<(), Error> {
         let mut inner = self.inner.write().await;
@@ -750,7 +1047,7 @@ impl Context {
                 Err(e) => return Err(format!("session start failed: {e}").into()),
             };
             let mut inner = self.inner.write().await;
-            inner.current = Some(SessionChildSet::user(s, None));
+            inner.current = Some(SessionChildSet::user(s, None, None, None));
         }
 
         Ok(())
@@ -759,8 +1056,9 @@ impl Context {
     async fn await_handover_start(
         &self,
         session: &mut Session,
-        user_tty: TerminalMode,
-        ready_write_fd: OwnedFd,
+        target_tty: TerminalMode,
+        ready_write_fd: Option<OwnedFd>,
+        logout_child_fd: Option<OwnedFd>,
         timeout: Duration,
     ) -> Result<SessionChild, (Error, bool)> {
         let exited_wait = async {
@@ -776,7 +1074,7 @@ impl Context {
             }
         };
         tokio::select! {
-            res = session.start_with(Some(user_tty), Some(ready_write_fd)) => {
+            res = session.start_with(Some(target_tty), ready_write_fd, logout_child_fd) => {
                 res.map_err(|e| (e, false))
             }
             _ = exited_wait => {
@@ -788,25 +1086,40 @@ impl Context {
         }
     }
 
-    async fn recover_aborted_handover(&self, user_vt_path: Option<&str>, greeter_gone: bool) {
-        restore_vt_text_mode(user_vt_path);
-        if greeter_gone {
+    async fn recover_aborted_handover(
+        &self,
+        failed_vt: Option<usize>,
+        failed_vt_path: Option<&str>,
+        current_gone: bool,
+        restore_vt: Option<usize>,
+        restore_vt_path: Option<&str>,
+    ) {
+        self.cleanup_retired_vt(false, failed_vt, failed_vt_path);
+        if current_gone {
+            if self.inner.read().await.terminating {
+                return;
+            }
             if let Ok(child) = self.start_greeter().await {
+                let (vt, vt_path) = vt_info(&self.term_mode);
                 let mut inner = self.inner.write().await;
-                if inner.current.is_none() {
-                    inner.current = Some(SessionChildSet::greeter(child));
+                if inner.current.is_none() && !inner.terminating {
+                    inner.current = Some(SessionChildSet::greeter(child, vt, vt_path));
+                } else {
+                    child.kill();
                 }
             }
         } else {
-            self.reactivate_greeter_vt();
+            self.reactivate_vt(restore_vt, restore_vt_path);
         }
     }
 
     async fn complete_seamless_handover(
         self: &Rc<Context>,
         user_child: SessionChild,
+        user_vt: Option<usize>,
         user_vt_path: Option<String>,
         ready_read_fd: OwnedFd,
+        logout_parent_fd: Option<OwnedFd>,
     ) -> Result<(), Error> {
         let mut inner = self.inner.write().await;
         let mut user_exited = inner.finish_handover();
@@ -823,10 +1136,22 @@ impl Context {
 
         if user_exited {
             let greeter_gone = inner.current.is_none();
+            let (greeter_vt, greeter_vt_path) = inner
+                .current
+                .as_ref()
+                .map(|c| (c.vt, c.vt_path.clone()))
+                .unwrap_or((None, None));
             drop(inner);
             drop(ready_read_fd);
-            self.recover_aborted_handover(user_vt_path.as_deref(), greeter_gone)
-                .await;
+            drop(logout_parent_fd);
+            self.recover_aborted_handover(
+                user_vt,
+                user_vt_path.as_deref(),
+                greeter_gone,
+                greeter_vt,
+                greeter_vt_path.as_deref(),
+            )
+            .await;
             let msg = if greeter_gone {
                 "session exited during handover after greeter exited"
             } else {
@@ -835,27 +1160,302 @@ impl Context {
             return Err(msg.into());
         }
 
-        if let Some(old_retiring) = inner.retiring_greeter.take() {
+        if let Some(old_retiring) = inner.retiring_session.take() {
             old_retiring.child.kill();
+            self.cleanup_retired_vt(
+                old_retiring.is_greeter,
+                old_retiring.vt,
+                old_retiring.vt_path.as_deref(),
+            );
         }
         if let Some(old_greeter) = inner.current.take() {
             let greeter_pid = old_greeter.child.task;
-            let retire_task = self.spawn_retire_greeter_task(
+            let retire_task = self.spawn_retire_session_task(
                 greeter_pid,
                 Some(ready_read_fd),
+                None,
                 SEAMLESS_READY_FALLBACK_TIMEOUT,
+                Duration::ZERO,
                 RETIRE_TERM_INTERVAL,
                 RETIRE_KILL_AFTER,
             );
-            inner.retiring_greeter = Some(RetiringGreeter {
+            inner.retiring_session = Some(RetiringSession {
                 child: old_greeter.child,
+                is_greeter: true,
+                vt: old_greeter.vt,
+                vt_path: old_greeter.vt_path.clone(),
                 retire_task: Some(retire_task),
             });
         }
-        inner.current = Some(SessionChildSet::user(user_child, user_vt_path));
+        let logout_watch =
+            logout_parent_fd.map(|fd| self.spawn_logout_watcher_task(user_child.task, fd));
+        inner.current = Some(SessionChildSet::user(
+            user_child,
+            user_vt,
+            user_vt_path,
+            logout_watch,
+        ));
         drop(inner);
 
         Ok(())
+    }
+
+    async fn abort_logout_handover(
+        &self,
+        greeter_vt: Option<usize>,
+        greeter_vt_path: Option<&str>,
+        logout_sock: OwnedFd,
+    ) {
+        let (user_gone, terminating) = {
+            let mut inner = self.inner.write().await;
+            inner.finish_handover();
+            (inner.current.is_none(), inner.terminating)
+        };
+        if terminating {
+            self.cleanup_retired_vt(false, greeter_vt, greeter_vt_path);
+            send_logout_ack(logout_sock);
+            return;
+        }
+        if user_gone {
+            drop(logout_sock);
+            self.recover_aborted_handover(greeter_vt, greeter_vt_path, true, None, None)
+                .await;
+        } else {
+            self.cleanup_retired_vt(false, greeter_vt, greeter_vt_path);
+            send_logout_ack(logout_sock);
+        }
+    }
+
+    /// Reverse 2-VT seamless logout: start the greeter on a distinct
+    /// `KD_GRAPHICS` VT while the user compositor stays paused on its VT, then
+    /// ACK the user compositor once the greeter signals Frame-1 readiness.
+    async fn handle_seamless_logout(self: &Rc<Context>, user_pid: Pid, logout_sock: OwnedFd) {
+        let (old_retiring, current_user_vt) = {
+            let mut inner = self.inner.write().await;
+            if inner.terminating || inner.handover_in_progress || inner.scheduled.is_some() {
+                drop(inner);
+                send_logout_ack(logout_sock);
+                return;
+            }
+            let current = match inner.current.as_mut() {
+                Some(c) if !c.is_greeter && c.child.owns_pid(user_pid) => c,
+                _ => {
+                    drop(inner);
+                    send_logout_ack(logout_sock);
+                    return;
+                }
+            };
+            // Detach our own JoinHandle so swapping `inner.current` below does
+            // not abort the currently executing logout handover task.
+            if let Some(watch) = current.logout_watch.take() {
+                watch.detach();
+            }
+            let user_vt = current.vt;
+            let retiring = inner.retiring_session.take();
+            inner.handover_in_progress = true;
+            inner.handover_pid = None;
+            inner.handover_exited = false;
+            inner.handover_vt_path = None;
+            (retiring, user_vt)
+        };
+
+        let guard = HandoverGuard::new(self);
+
+        if let Some(old_retiring) = old_retiring {
+            self.retire_existing_session(old_retiring, RETIRE_QUICK_LOGOUT_GRACE)
+                .await;
+        }
+
+        let (greeter_tty, do_seamless) = self.allocate_handover_tty(current_user_vt, true);
+        if !do_seamless {
+            guard.disarm();
+            self.abort_logout_handover(None, None, logout_sock).await;
+            return;
+        }
+
+        let (greeter_vt, greeter_vt_path) = vt_info(&greeter_tty);
+
+        let (ready_read_fd, ready_write_fd) = match create_readiness_pipe() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("greetd: seamless logout readiness pipe failed: {e}");
+                guard.disarm();
+                self.abort_logout_handover(None, None, logout_sock).await;
+                return;
+            }
+        };
+
+        let mut greeter_session = match self.prepare_greeter_session(&greeter_tty).await {
+            Ok(sess) => sess,
+            Err(e) => {
+                eprintln!("greetd: seamless logout greeter setup failed: {e}");
+                drop(ready_read_fd);
+                drop(ready_write_fd);
+                guard.disarm();
+                self.abort_logout_handover(greeter_vt, greeter_vt_path.as_deref(), logout_sock)
+                    .await;
+                return;
+            }
+        };
+
+        let handover_pid = greeter_session.pid();
+        {
+            let mut inner = self.inner.write().await;
+            if inner.terminating {
+                drop(inner);
+                drop(ready_read_fd);
+                drop(ready_write_fd);
+                let _ = greeter_session.cancel().await;
+                guard.disarm();
+                self.abort_logout_handover(greeter_vt, greeter_vt_path.as_deref(), logout_sock)
+                    .await;
+                return;
+            }
+            inner.handover_pid = Some(handover_pid);
+            inner.handover_exited = false;
+            inner.handover_vt_path = greeter_vt_path.clone();
+        }
+
+        let greeter_child = match self
+            .await_handover_start(
+                &mut greeter_session,
+                greeter_tty,
+                Some(ready_write_fd),
+                None,
+                HANDOVER_START_TIMEOUT,
+            )
+            .await
+        {
+            Ok(child) => {
+                guard.disarm();
+                child
+            }
+            Err((e, timed_out)) => {
+                eprintln!("greetd: seamless logout greeter start failed: {e}");
+                drop(ready_read_fd);
+                let already_exited = self.inner.read().await.handover_exited;
+                guard.disarm();
+                if !already_exited {
+                    let _ = greeter_session.cancel().await;
+                    if timed_out {
+                        let _ =
+                            nix::sys::signal::kill(handover_pid, nix::sys::signal::Signal::SIGTERM);
+                    }
+                }
+                self.abort_logout_handover(greeter_vt, greeter_vt_path.as_deref(), logout_sock)
+                    .await;
+                return;
+            }
+        };
+
+        self.complete_logout_handover(
+            greeter_child,
+            greeter_vt,
+            greeter_vt_path,
+            ready_read_fd,
+            logout_sock,
+        )
+        .await;
+    }
+
+    async fn prepare_greeter_session(&self, term_mode: &TerminalMode) -> Result<Session, Error> {
+        let mut sess = Session::new_external()?;
+        sess.initiate(
+            &self.greeter_service,
+            SessionClass::Greeter,
+            &self.greeter_user,
+            false,
+            term_mode,
+            self.source_profile,
+            &self.listener_path,
+        )
+        .await?;
+        loop {
+            match sess.get_state().await {
+                Ok(SessionState::Ready) => break,
+                Ok(SessionState::Question(_, _)) => sess.post_response(None).await?,
+                Err(err) => return Err(format!("greeter start failed: {err}").into()),
+            }
+        }
+        sess.send_args(vec![self.greeter_bin.clone()], vec![])
+            .await?;
+        Ok(sess)
+    }
+
+    async fn complete_logout_handover(
+        self: &Rc<Context>,
+        greeter_child: SessionChild,
+        greeter_vt: Option<usize>,
+        greeter_vt_path: Option<String>,
+        ready_read_fd: OwnedFd,
+        logout_sock: OwnedFd,
+    ) {
+        let mut inner = self.inner.write().await;
+        if inner.terminating {
+            inner.finish_handover();
+            drop(inner);
+            drop(ready_read_fd);
+            greeter_child.kill();
+            self.cleanup_retired_vt(false, greeter_vt, greeter_vt_path.as_deref());
+            send_logout_ack(logout_sock);
+            return;
+        }
+        let mut greeter_exited = inner.finish_handover();
+        if !greeter_exited {
+            match waitpid(greeter_child.task, Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::Exited(..))
+                | Ok(WaitStatus::Signaled(..))
+                | Err(nix::errno::Errno::ECHILD) => {
+                    greeter_exited = true;
+                }
+                _ => {}
+            }
+        }
+
+        if greeter_exited {
+            drop(inner);
+            drop(ready_read_fd);
+            self.abort_logout_handover(greeter_vt, greeter_vt_path.as_deref(), logout_sock)
+                .await;
+            return;
+        }
+
+        if let Some(old_retiring) = inner.retiring_session.take() {
+            old_retiring.child.kill();
+            self.cleanup_retired_vt(
+                old_retiring.is_greeter,
+                old_retiring.vt,
+                old_retiring.vt_path.as_deref(),
+            );
+        }
+        if let Some(old_user) = inner.current.take() {
+            let old_user_pid = old_user.child.task;
+            let retire_task = self.spawn_retire_session_task(
+                old_user_pid,
+                Some(ready_read_fd),
+                Some(logout_sock),
+                SEAMLESS_READY_FALLBACK_TIMEOUT,
+                RETIRE_ACK_GRACE,
+                RETIRE_TERM_INTERVAL,
+                RETIRE_KILL_AFTER,
+            );
+            inner.retiring_session = Some(RetiringSession {
+                child: old_user.child,
+                is_greeter: false,
+                vt: old_user.vt,
+                vt_path: old_user.vt_path.clone(),
+                retire_task: Some(retire_task),
+            });
+        } else {
+            drop(ready_read_fd);
+            drop(logout_sock);
+        }
+        inner.current = Some(SessionChildSet::greeter(
+            greeter_child,
+            greeter_vt,
+            greeter_vt_path,
+        ));
+        drop(inner);
     }
 
     /// Notify the Context that it needs to check its children for termination.
@@ -874,22 +1474,31 @@ impl Context {
                         self.handover_notify.notify_waiters();
                         continue;
                     }
-                    if let Some(g) = &inner.retiring_greeter {
-                        if g.child.owns_pid(pid) {
-                            inner.retiring_greeter = None;
+                    if let Some(r) = &inner.retiring_session {
+                        if r.child.owns_pid(pid) {
+                            let retired = inner.retiring_session.take();
+                            drop(inner);
+                            if let Some(retired) = retired {
+                                self.cleanup_retired_vt(
+                                    retired.is_greeter,
+                                    retired.vt,
+                                    retired.vt_path.as_deref(),
+                                );
+                            }
                             continue;
                         }
                     }
 
-                    let (was_greeter, sesion_length, user_vt_path) = match inner.current.take() {
-                        Some(s) if s.child.owns_pid(pid) => {
-                            (s.is_greeter, s.time.elapsed(), s.user_vt_path)
-                        }
-                        other => {
-                            inner.current = other;
-                            continue;
-                        }
-                    };
+                    let (was_greeter, sesion_length, session_vt, session_vt_path) =
+                        match inner.current.take() {
+                            Some(s) if s.child.owns_pid(pid) => {
+                                (s.is_greeter, s.time.elapsed(), s.vt, s.vt_path.clone())
+                            }
+                            other => {
+                                inner.current = other;
+                                continue;
+                            }
+                        };
 
                     match inner.scheduled.take() {
                         Some(mut scheduled) => {
@@ -897,30 +1506,42 @@ impl Context {
                             // start our scheduled session.
                             alarm::cancel();
                             drop(inner);
-                            restore_vt_text_mode(user_vt_path.as_deref());
+                            self.cleanup_retired_vt(
+                                was_greeter,
+                                session_vt,
+                                session_vt_path.as_deref(),
+                            );
                             let s = match scheduled.session.start().await {
                                 Ok(s) => s,
                                 Err(e) => return Err(format!("session start failed: {e}").into()),
                             };
                             let mut inner = self.inner.write().await;
-                            inner.current = Some(SessionChildSet::user(s, None));
+                            inner.current = Some(SessionChildSet::user(s, None, None, None));
                         }
                         None => {
-                            if was_greeter {
-                                if inner.handover_in_progress {
-                                    continue;
+                            if inner.handover_in_progress {
+                                drop(inner);
+                                if !was_greeter {
+                                    self.cleanup_retired_vt(
+                                        false,
+                                        session_vt,
+                                        session_vt_path.as_deref(),
+                                    );
                                 }
+                                continue;
+                            }
+                            if was_greeter {
                                 return Err("greeter exited without creating a session".into());
                             }
-                            let old_greeter = inner.retiring_greeter.take();
+                            let old_retiring = inner.retiring_session.take();
                             drop(inner);
 
-                            restore_vt_text_mode(user_vt_path.as_deref());
+                            self.cleanup_retired_vt(false, session_vt, session_vt_path.as_deref());
 
                             let teardown_start = Instant::now();
-                            if let Some(old_greeter) = old_greeter {
-                                self.retire_existing_greeter(
-                                    old_greeter,
+                            if let Some(old_retiring) = old_retiring {
+                                self.retire_existing_session(
+                                    old_retiring,
                                     RETIRE_QUICK_LOGOUT_GRACE,
                                 )
                                 .await;
@@ -933,8 +1554,9 @@ impl Context {
                                 }
                             }
                             let child = self.start_greeter().await?;
+                            let (vt, vt_path) = vt_info(&self.term_mode);
                             let mut inner = self.inner.write().await;
-                            inner.current = Some(SessionChildSet::greeter(child));
+                            inner.current = Some(SessionChildSet::greeter(child, vt, vt_path));
                         }
                     }
                 }
@@ -959,6 +1581,7 @@ impl Context {
     pub async fn terminate(&self) -> Result<(), Error> {
         let (retiring, current, handover_pid, active_user_vt) = {
             let mut inner = self.inner.write().await;
+            inner.terminating = true;
             if let Some(mut sess) = inner.configuring.take() {
                 let _ = sess.session.cancel().await;
             }
@@ -966,23 +1589,25 @@ impl Context {
                 alarm::cancel();
                 let _ = sess.session.cancel().await;
             }
-            let retiring = inner.retiring_greeter.take();
+            let retiring = inner.retiring_session.take();
             let current = inner.current.take();
             let handover_pid = inner.handover_pid.take();
             inner.handover_in_progress = false;
             inner.handover_exited = false;
-            let active_user_vt = inner
-                .handover_vt_path
-                .take()
-                .or_else(|| current.as_ref().and_then(|c| c.user_vt_path.clone()));
+            let active_user_vt = inner.handover_vt_path.take().or_else(|| {
+                current
+                    .as_ref()
+                    .filter(|c| !c.is_greeter)
+                    .and_then(|c| c.vt_path.clone())
+            });
             (retiring, current, handover_pid, active_user_vt)
         };
 
         if let Some(pid) = handover_pid {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
         }
-        if let Some(old_greeter) = retiring {
-            self.retire_existing_greeter(old_greeter, RETIRE_QUICK_LOGOUT_GRACE)
+        if let Some(old_retiring) = retiring {
+            self.retire_existing_session(old_retiring, RETIRE_QUICK_LOGOUT_GRACE)
                 .await;
         }
         if let Some(sess) = current {
@@ -1059,39 +1684,41 @@ mod tests {
         // Active greeter, but handover_in_progress = true -> reject concurrent create/start.
         {
             let mut inner = ctx.inner.write().await;
-            inner.current = Some(SessionChildSet {
-                child: SessionChild {
+            inner.current = Some(SessionChildSet::greeter(
+                SessionChild {
                     task: Pid::from_raw(999_999),
                     sub_task: Pid::from_raw(999_998),
                 },
-                time: Instant::now(),
-                is_greeter: true,
-                user_vt_path: None,
-            });
+                None,
+                None,
+            ));
             inner.handover_in_progress = true;
         }
         assert!(ctx.create_session("alice".into()).await.is_err());
         assert!(ctx.start(vec!["/bin/true".into()], vec![]).await.is_err());
 
-        // Handover finished: current is now a user session (retiring_greeter still alive).
+        // Handover finished: current is now a user session (retiring_session still alive).
         // Compromised retiring greeter must NOT be able to create or start another session.
         {
             let mut inner = ctx.inner.write().await;
             inner.handover_in_progress = false;
             let old = inner.current.take().unwrap();
-            inner.retiring_greeter = Some(RetiringGreeter {
+            inner.retiring_session = Some(RetiringSession {
                 child: old.child,
+                is_greeter: true,
+                vt: None,
+                vt_path: None,
                 retire_task: None,
             });
-            inner.current = Some(SessionChildSet {
-                child: SessionChild {
+            inner.current = Some(SessionChildSet::user(
+                SessionChild {
                     task: Pid::from_raw(999_997),
                     sub_task: Pid::from_raw(999_996),
                 },
-                time: Instant::now(),
-                is_greeter: false,
-                user_vt_path: None,
-            });
+                None,
+                None,
+                None,
+            ));
         }
         assert!(ctx.create_session("root".into()).await.is_err());
         assert!(ctx.start(vec!["/bin/sh".into()], vec![]).await.is_err());
@@ -1100,7 +1727,7 @@ mod tests {
         let _ = ctx.cancel().await;
         let inner = ctx.inner.read().await;
         assert!(matches!(inner.current, Some(ref c) if !c.is_greeter));
-        assert!(inner.retiring_greeter.is_some());
+        assert!(inner.retiring_session.is_some());
     }
 
     #[tokio::test]
@@ -1114,18 +1741,23 @@ mod tests {
 
                 {
                     let mut inner = ctx.inner.write().await;
-                    let handle = ctx.spawn_retire_greeter_task(
+                    let handle = ctx.spawn_retire_session_task(
                         pid,
                         Some(read_fd),
+                        None,
                         Duration::from_secs(10),
+                        Duration::ZERO,
                         Duration::from_millis(50),
                         Duration::from_secs(5),
                     );
-                    inner.retiring_greeter = Some(RetiringGreeter {
+                    inner.retiring_session = Some(RetiringSession {
                         child: SessionChild {
                             task: pid,
                             sub_task: pid,
                         },
+                        is_greeter: true,
+                        vt: None,
+                        vt_path: None,
                         retire_task: Some(handle),
                     });
                 }
@@ -1146,7 +1778,7 @@ mod tests {
                     "retiring greeter did not exit promptly after readiness byte"
                 );
                 drop(write_fd);
-                ctx.inner.write().await.retiring_greeter = None;
+                ctx.inner.write().await.retiring_session = None;
             })
             .await;
     }
@@ -1162,18 +1794,23 @@ mod tests {
 
                 {
                     let mut inner = ctx.inner.write().await;
-                    let handle = ctx.spawn_retire_greeter_task(
+                    let handle = ctx.spawn_retire_session_task(
                         pid,
                         Some(read_fd),
+                        None,
                         Duration::from_secs(10),
+                        Duration::ZERO,
                         Duration::from_millis(50),
                         Duration::from_secs(5),
                     );
-                    inner.retiring_greeter = Some(RetiringGreeter {
+                    inner.retiring_session = Some(RetiringSession {
                         child: SessionChild {
                             task: pid,
                             sub_task: pid,
                         },
+                        is_greeter: true,
+                        vt: None,
+                        vt_path: None,
                         retire_task: Some(handle),
                     });
                 }
@@ -1188,7 +1825,7 @@ mod tests {
                     wait_child_exit(&mut proc, Duration::from_secs(2)).await,
                     "retiring greeter did not exit promptly after readiness pipe EOF"
                 );
-                ctx.inner.write().await.retiring_greeter = None;
+                ctx.inner.write().await.retiring_session = None;
             })
             .await;
     }
@@ -1207,18 +1844,23 @@ mod tests {
 
                 {
                     let mut inner = ctx.inner.write().await;
-                    let handle = ctx.spawn_retire_greeter_task(
+                    let handle = ctx.spawn_retire_session_task(
                         pid,
                         Some(read_fd),
+                        None,
                         Duration::from_millis(120),
+                        Duration::ZERO,
                         Duration::from_millis(40),
                         Duration::from_millis(200),
                     );
-                    inner.retiring_greeter = Some(RetiringGreeter {
+                    inner.retiring_session = Some(RetiringSession {
                         child: SessionChild {
                             task: pid,
                             sub_task: pid,
                         },
+                        is_greeter: true,
+                        vt: None,
+                        vt_path: None,
                         retire_task: Some(handle),
                     });
                 }
@@ -1229,7 +1871,7 @@ mod tests {
                     wait_child_exit(&mut proc, Duration::from_secs(2)).await,
                     "stubborn retiring greeter was not killed via fallback + SIGKILL escalation"
                 );
-                ctx.inner.write().await.retiring_greeter = None;
+                ctx.inner.write().await.retiring_session = None;
             })
             .await;
     }
@@ -1237,9 +1879,58 @@ mod tests {
     #[test]
     fn allocate_user_tty_falls_back_cleanly_when_not_terminal() {
         let ctx = make_test_context(true);
-        let (mode, seamless) = ctx.allocate_user_tty();
+        let (mode, seamless) = ctx.allocate_user_tty(None);
         assert!(!seamless);
         assert!(matches!(mode, TerminalMode::Stdin));
+    }
+
+    #[test]
+    fn allocate_handover_tty_prefers_configured_vt_when_distinct() {
+        let ctx = Context::new(
+            "/bin/true".into(),
+            "greeter".into(),
+            "greetd".into(),
+            "greetd".into(),
+            TerminalMode::Terminal {
+                path: "/dev/tty1".into(),
+                vt: 1,
+                switch: true,
+                graphics: true,
+            },
+            true,
+            false,
+            String::new(),
+            "/tmp/nonexistent-greetd.sock".into(),
+        );
+        // Logout from user on VT 2 reuses configured greeter VT 1 directly.
+        let (mode, seamless) = ctx.allocate_handover_tty(Some(2), true);
+        assert!(seamless);
+        match mode {
+            TerminalMode::Terminal {
+                path,
+                vt,
+                switch,
+                graphics,
+            } => {
+                assert_eq!(path, "/dev/tty1");
+                assert_eq!(vt, 1);
+                assert!(switch);
+                assert!(graphics);
+            }
+            TerminalMode::Stdin => panic!("expected terminal mode"),
+        }
+        // Login from greeter on VT 2 (after initial_session logout) reuses VT 1.
+        let (user_mode, user_seamless) = ctx.allocate_user_tty(Some(2));
+        assert!(user_seamless);
+        assert!(matches!(
+            user_mode,
+            TerminalMode::Terminal {
+                vt: 1,
+                switch: true,
+                graphics: true,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -1250,29 +1941,32 @@ mod tests {
 
         {
             let mut inner = ctx.inner.write().await;
-            inner.retiring_greeter = Some(RetiringGreeter {
+            inner.retiring_session = Some(RetiringSession {
                 child: SessionChild {
                     task: pid,
                     sub_task: pid,
                 },
+                is_greeter: true,
+                vt: None,
+                vt_path: None,
                 retire_task: None,
             });
         }
 
         // Triggering SIGALRM handler (which belongs exclusively to `scheduled`)
-        // must NOT send SIGTERM/SIGKILL to `retiring_greeter` or re-arm alarm().
+        // must NOT send SIGTERM/SIGKILL to `retiring_session` or re-arm alarm().
         ctx.alarm().await.expect("alarm ok");
         sleep(Duration::from_millis(50)).await;
         assert!(
             proc.try_wait().unwrap().is_none(),
-            "alarm() unexpectedly terminated retiring_greeter"
+            "alarm() unexpectedly terminated retiring_session"
         );
         // Ensure no POSIX alarm was left armed by alarm().
         assert_eq!(alarm::cancel(), None);
 
         let _ = proc.kill();
         let _ = proc.wait();
-        ctx.inner.write().await.retiring_greeter = None;
+        ctx.inner.write().await.retiring_session = None;
     }
 
     #[test]
@@ -1374,11 +2068,14 @@ mod tests {
         }
         let sub_pid = sub_pid.expect("sub_task pid written");
 
-        let retiring = RetiringGreeter {
+        let retiring = RetiringSession {
             child: SessionChild {
                 task: worker_pid,
                 sub_task: sub_pid,
             },
+            is_greeter: true,
+            vt: None,
+            vt_path: None,
             retire_task: None,
         };
 
@@ -1391,11 +2088,11 @@ mod tests {
                     sleep(Duration::from_millis(20)).await;
                     assert!(
                         ctx_ref.inner.try_read().is_ok(),
-                        "inner lock must not be held during retiring_greeter teardown"
+                        "inner lock must not be held during retiring_session teardown"
                     );
                     let _ = done_tx.send(());
                 });
-                ctx.retire_existing_greeter(retiring, Duration::from_secs(2))
+                ctx.retire_existing_session(retiring, Duration::from_secs(2))
                     .await;
                 let _ = done_rx.await;
                 let _ = check_lock.await;
@@ -1424,16 +2121,19 @@ mod tests {
         let (proc, pid) = spawn_sleep_child(true);
         sleep(Duration::from_millis(80)).await;
 
-        let retiring = RetiringGreeter {
+        let retiring = RetiringSession {
             child: SessionChild {
                 task: pid,
                 sub_task: pid,
             },
+            is_greeter: true,
+            vt: None,
+            vt_path: None,
             retire_task: None,
         };
 
         let start = Instant::now();
-        ctx.retire_existing_greeter(retiring, Duration::from_millis(180))
+        ctx.retire_existing_session(retiring, Duration::from_millis(180))
             .await;
         let elapsed = start.elapsed();
 
@@ -1464,15 +2164,14 @@ mod tests {
 
         {
             let mut inner = ctx.inner.write().await;
-            inner.current = Some(SessionChildSet {
-                child: SessionChild {
+            inner.current = Some(SessionChildSet::greeter(
+                SessionChild {
                     task: greeter_pid,
                     sub_task: greeter_pid,
                 },
-                time: Instant::now(),
-                is_greeter: true,
-                user_vt_path: None,
-            });
+                None,
+                None,
+            ));
             inner.handover_in_progress = true;
             inner.handover_pid = Some(user_pid);
             inner.handover_exited = false;
@@ -1494,7 +2193,7 @@ mod tests {
         std::mem::forget(user_proc);
 
         // Completing the handover must detect the early exit, abort cleanly,
-        // keep the active greeter in `current`, and never populate `retiring_greeter`.
+        // keep the active greeter in `current`, and never populate `retiring_session`.
         let (read_fd, _write_fd) = create_readiness_pipe().expect("pipe");
         let res = ctx
             .complete_seamless_handover(
@@ -1503,7 +2202,9 @@ mod tests {
                     sub_task: user_pid,
                 },
                 None,
+                None,
                 read_fd,
+                None,
             )
             .await;
         assert!(
@@ -1516,7 +2217,7 @@ mod tests {
             assert!(!inner.handover_in_progress);
             assert_eq!(inner.handover_pid, None);
             assert!(!inner.handover_exited);
-            assert!(inner.retiring_greeter.is_none());
+            assert!(inner.retiring_session.is_none());
             assert!(
                 matches!(&inner.current, Some(c) if c.is_greeter && c.child.owns_pid(greeter_pid)),
                 "active greeter must remain intact after aborted handover"
@@ -1537,10 +2238,14 @@ mod tests {
                 let (mut greeter_proc, greeter_pid) = spawn_sleep_child(false);
                 {
                     let mut inner = ctx.inner.write().await;
-                    inner.current = Some(SessionChildSet::greeter(SessionChild {
-                        task: greeter_pid,
-                        sub_task: greeter_pid,
-                    }));
+                    inner.current = Some(SessionChildSet::greeter(
+                        SessionChild {
+                            task: greeter_pid,
+                            sub_task: greeter_pid,
+                        },
+                        None,
+                        None,
+                    ));
                 }
 
                 // 1. Worker closes socketpair (e.g. crash before FinalChildPid):
@@ -1561,7 +2266,7 @@ mod tests {
                 }
                 let dropper = std::thread::spawn(move || {
                     let mut buf = [0u8; 10240];
-                    let _ = crate::session::worker::ParentToSessionChild::recv_with_fd(
+                    let _ = crate::session::worker::ParentToSessionChild::recv_with_fds(
                         &child_sock,
                         &mut buf,
                     );
@@ -1571,7 +2276,8 @@ mod tests {
                     .await_handover_start(
                         &mut session,
                         TerminalMode::Stdin,
-                        write_fd,
+                        Some(write_fd),
+                        None,
                         Duration::from_secs(5),
                     )
                     .await;
@@ -1622,7 +2328,8 @@ mod tests {
                     .await_handover_start(
                         &mut session2,
                         TerminalMode::Stdin,
-                        write_fd2,
+                        Some(write_fd2),
+                        None,
                         Duration::from_secs(5),
                     )
                     .await;
@@ -1651,7 +2358,8 @@ mod tests {
                     .await_handover_start(
                         &mut session3,
                         TerminalMode::Stdin,
-                        write_fd3,
+                        Some(write_fd3),
+                        None,
                         Duration::from_millis(40),
                     )
                     .await;
@@ -1683,7 +2391,9 @@ mod tests {
                     task: user_pid,
                     sub_task: user_pid,
                 },
+                Some(99),
                 Some("/dev/tty99-test".into()),
+                None,
             ));
         }
 
@@ -1704,5 +2414,270 @@ mod tests {
         let restored = RECORDED_VT_RESTORES.with(|v| v.borrow().clone());
         assert_eq!(restored, vec!["/dev/tty99-test".to_string()]);
         drain_test_children();
+    }
+
+    #[tokio::test]
+    async fn logout_handover_acks_user_after_greeter_ready_and_retires_cleanly() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                let ctx = make_test_context(true);
+                let (mut user_proc, user_pid) = spawn_sleep_child(false);
+                let (mut greeter_proc, greeter_pid) = spawn_sleep_child(false);
+                let (ready_read_fd, ready_write_fd) = create_readiness_pipe().expect("pipe");
+                let (logout_parent, logout_child) =
+                    create_logout_socketpair().expect("logout socketpair");
+
+                {
+                    let mut inner = ctx.inner.write().await;
+                    inner.current = Some(SessionChildSet::user(
+                        SessionChild {
+                            task: user_pid,
+                            sub_task: user_pid,
+                        },
+                        Some(2),
+                        Some("/dev/tty98-test".into()),
+                        None,
+                    ));
+                    inner.handover_in_progress = true;
+                    inner.handover_pid = Some(greeter_pid);
+                }
+
+                // Complete reverse handover: greeter becomes `current`, user moves to `retiring_session`.
+                ctx.complete_logout_handover(
+                    SessionChild {
+                        task: greeter_pid,
+                        sub_task: greeter_pid,
+                    },
+                    Some(1),
+                    Some("/dev/tty97-test".into()),
+                    ready_read_fd,
+                    logout_parent,
+                )
+                .await;
+
+                {
+                    let inner = ctx.inner.read().await;
+                    assert!(matches!(&inner.current, Some(c) if c.is_greeter && c.child.owns_pid(greeter_pid)));
+                    assert!(matches!(&inner.retiring_session, Some(r) if !r.is_greeter && r.child.owns_pid(user_pid)));
+                }
+
+                // Before greeter signals readiness, user must NOT receive logout ACK yet.
+                sleep(Duration::from_millis(40)).await;
+                let mut ack = [0u8; 4];
+                let pre = unsafe {
+                    libc::recv(
+                        logout_child.as_raw_fd(),
+                        ack.as_mut_ptr().cast(),
+                        ack.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                assert_eq!(pre, -1);
+
+                // Greeter flips Frame 1 and writes readiness byte.
+                let ready = b"1";
+                let written = unsafe {
+                    libc::write(
+                        ready_write_fd.as_raw_fd(),
+                        ready.as_ptr().cast(),
+                        ready.len(),
+                    )
+                };
+                assert_eq!(written, 1);
+                drop(ready_write_fd);
+
+                // User receives 'G' ACK promptly without being SIGTERMed first.
+                let mut got_ack = false;
+                for _ in 0..80 {
+                    let n = unsafe {
+                        libc::recv(
+                            logout_child.as_raw_fd(),
+                            ack.as_mut_ptr().cast(),
+                            ack.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if n == 1 && ack[0] == SEAMLESS_LOGOUT_ACK_BYTE {
+                        got_ack = true;
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+                assert!(got_ack, "user compositor must receive 'G' ACK after greeter Frame-1 readiness");
+
+                // Simulate user exiting cleanly upon receiving ACK and being reaped.
+                RECORDED_VT_RESTORES.with(|v| v.borrow_mut().clear());
+                let _ = user_proc.kill();
+                std::mem::forget(user_proc);
+                for _ in 0..50 {
+                    ctx.check_children().await.expect("check_children");
+                    if ctx.inner.read().await.retiring_session.is_none() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+                assert!(ctx.inner.read().await.retiring_session.is_none());
+                let restored = RECORDED_VT_RESTORES.with(|v| v.borrow().clone());
+                assert_eq!(restored, vec!["/dev/tty98-test".to_string()]);
+
+                let _ = greeter_proc.kill();
+                let _ = greeter_proc.wait();
+                ctx.inner.write().await.current = None;
+                drain_test_children();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn logout_request_aborts_cleanly_with_ack_when_seamless_vt_unavailable() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                // Stdin terminal mode cannot allocate a second VT, so logout handover
+                // must immediately send ACK so the user compositor exits without hanging.
+                let ctx = make_test_context(true);
+                let (mut user_proc, user_pid) = spawn_sleep_child(false);
+                let (logout_parent, logout_child) =
+                    create_logout_socketpair().expect("logout socketpair");
+
+                {
+                    let mut inner = ctx.inner.write().await;
+                    let watch = ctx.spawn_logout_watcher_task(user_pid, logout_parent);
+                    inner.current = Some(SessionChildSet::user(
+                        SessionChild {
+                            task: user_pid,
+                            sub_task: user_pid,
+                        },
+                        None,
+                        None,
+                        Some(watch),
+                    ));
+                }
+
+                // User sends logout request 'L'.
+                let req = [SEAMLESS_LOGOUT_REQUEST_BYTE];
+                let n = unsafe {
+                    libc::send(logout_child.as_raw_fd(), req.as_ptr().cast(), req.len(), 0)
+                };
+                assert_eq!(n, 1);
+
+                // Must promptly receive 'G' ACK fallback without getting stuck.
+                let mut ack = [0u8; 4];
+                let mut got_ack = false;
+                for _ in 0..80 {
+                    let r = unsafe {
+                        libc::recv(
+                            logout_child.as_raw_fd(),
+                            ack.as_mut_ptr().cast(),
+                            ack.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if r == 1 && ack[0] == SEAMLESS_LOGOUT_ACK_BYTE {
+                        got_ack = true;
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    got_ack,
+                    "fallback must ACK user when 2-VT allocation is unavailable"
+                );
+                assert!(!ctx.inner.read().await.handover_in_progress);
+
+                let _ = user_proc.kill();
+                let _ = user_proc.wait();
+                ctx.inner.write().await.current = None;
+                drain_test_children();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn logout_eof_without_request_does_not_trigger_handover() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                let (logout_parent, logout_child) =
+                    create_logout_socketpair().expect("logout socketpair");
+                drop(logout_child);
+                let res = wait_for_logout_request(logout_parent).await;
+                assert!(
+                    res.is_none(),
+                    "EOF without 'L' must not trigger seamless logout"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn logout_retire_escalates_if_user_ignores_ack_and_sigterm() {
+        let _guard = CHILD_TEST_LOCK.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                let ctx = make_test_context(true);
+                let (ready_read_fd, ready_write_fd) = create_readiness_pipe().expect("pipe");
+                let (logout_parent, logout_child) =
+                    create_logout_socketpair().expect("logout socketpair");
+                let (mut proc, pid) = spawn_sleep_child(true);
+                sleep(Duration::from_millis(80)).await;
+
+                {
+                    let mut inner = ctx.inner.write().await;
+                    let handle = ctx.spawn_retire_session_task(
+                        pid,
+                        Some(ready_read_fd),
+                        Some(logout_parent),
+                        Duration::from_secs(10),
+                        Duration::from_millis(60),
+                        Duration::from_millis(40),
+                        Duration::from_millis(160),
+                    );
+                    inner.retiring_session = Some(RetiringSession {
+                        child: SessionChild {
+                            task: pid,
+                            sub_task: pid,
+                        },
+                        is_greeter: false,
+                        vt: None,
+                        vt_path: None,
+                        retire_task: Some(handle),
+                    });
+                }
+
+                // Signal greeter readiness; user ignores 'G' ACK and SIGTERM trap,
+                // so retire task must escalate to SIGKILL after ack_grace + kill_after.
+                let ready = b"1";
+                assert_eq!(
+                    unsafe {
+                        libc::write(
+                            ready_write_fd.as_raw_fd(),
+                            ready.as_ptr().cast(),
+                            ready.len(),
+                        )
+                    },
+                    1
+                );
+                drop(ready_write_fd);
+
+                assert!(
+                    wait_child_exit(&mut proc, Duration::from_secs(2)).await,
+                    "wedged user session was not terminated after ACK grace + SIGKILL escalation"
+                );
+                let mut ack = [0u8; 4];
+                let r = unsafe {
+                    libc::recv(
+                        logout_child.as_raw_fd(),
+                        ack.as_mut_ptr().cast(),
+                        ack.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                assert_eq!(r, 1);
+                assert_eq!(ack[0], SEAMLESS_LOGOUT_ACK_BYTE);
+                ctx.inner.write().await.retiring_session = None;
+            })
+            .await;
     }
 }

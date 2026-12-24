@@ -28,7 +28,8 @@ user = "greeter"
 | --- | --- |
 | `[terminal] seamless = true` | Enable two-VT `KD_GRAPHICS` handover for Wayland sessions that opt in via `GREETD_SEAMLESS_HANDOVER=1` (default `false`; X11 and TTY sessions use normal `KD_MODE_TEXT` switching) |
 | `GREETD_SEAMLESS_HANDOVER=1` | Set by the Wayland session/greeter request to opt into seamless 2-VT graphics handover when `seamless = true` |
-| `GREETD_SEAMLESS_READY_FD` | File descriptor passed by `greetd` to the session worker to coordinate compositor readiness before retiring the greeter VT |
+| `GREETD_SEAMLESS_READY_FD` | File descriptor passed by `greetd` to the incoming session worker (user on login, greeter on logout) to signal Frame-1 readiness before retiring the outgoing VT |
+| `GREETD_SEAMLESS_LOGOUT_FD` | Bidirectional `SOCK_SEQPACKET` file descriptor passed by `greetd` to seamless user sessions; writing `'L'` starts the greeter on a distinct `KD_GRAPHICS` VT and waits for a `'G'` ACK after Frame-1 readiness before exiting |
 
 ## Build & Test
 
